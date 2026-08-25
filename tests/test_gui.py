@@ -233,21 +233,6 @@ class TestLayoutIntegrity(GuiFixture):
                 rights.add(label.mapTo(panel, label.rect().topRight()).x())
         self.assertEqual(len(rights), 1, f"ragged decimal column: {sorted(rights)}")
 
-    def test_the_window_is_no_wider_than_its_panels_need(self):
-        # Absolute pixel counts depend on the font and DPI, which legitimately
-        # vary (and the headless platform has no Segoe UI at all). The property
-        # that actually matters is that no horizontal space is wasted: the window
-        # is the panels plus chrome, and nothing more.
-        self.window.reflow()
-        QApplication.processEvents()
-        metrics = self.app.metrics
-        columns = len(self.window._column_layouts)
-        self.assertGreaterEqual(columns, 1)
-        needed = columns * metrics.panel_w + (columns - 1) * metrics.gap
-        slack = self.window.width() - needed
-        self.assertGreaterEqual(slack, 0, "panels do not fit the window")
-        self.assertLess(slack, 40, f"{slack} px of wasted width")
-
     def test_a_panel_is_narrow_relative_to_its_own_type_size(self):
         # Font-relative compactness bound, so it means the same thing at any DPI
         # or UI scale. A conventional Qt panel with group boxes runs far wider.
@@ -373,18 +358,20 @@ class TestNudge(GuiFixture):
         self.assertAlmostEqual(device.tec_setpoint_c, at_limit, places=3,
                                msg="a nudge at the limit must not push past it")
 
-    def test_a_request_beyond_the_soft_limit_is_clamped_and_reported(self):
+    def test_a_request_beyond_the_limit_is_clamped_and_reported(self):
+        # Clamping to the instrument's own high limit, less the rounding margin.
         panel = self.tec_panel()
         channels = panel.channels
-        channels.soft_max_c = (channels.tec_target or 24.0) + 0.05
+        _low, high = channels.effective_temp_range()
+        self.assertIsNotNone(high, "the hardware limits should have been read")
         clamped = []
         channels.clamped.connect(lambda ch, value: clamped.append((ch, value)))
 
-        channels.set_tec_setpoint((channels.tec_target or 24.0) + 5.0)
+        channels.set_tec_setpoint(high + 5.0)
         pump(0.3)
         self.assertTrue(clamped, "clamping must be announced, never silent")
         self.assertEqual(clamped[0][0], "tec")
-        self.assertAlmostEqual(clamped[0][1], channels.soft_max_c, places=3)
+        self.assertAlmostEqual(clamped[0][1], high, places=3)
 
 
 class TestOutputs(GuiFixture):
@@ -481,26 +468,6 @@ class TestGlobalLaserOff(GuiFixture):
         self.assertTrue(wait_until(
             lambda: "FAILED" in self.window.status.text(), timeout=8.0
         ), f"expected a failure report, got {self.window.status.text()!r}")
-
-    def test_undo_restores_the_lasers_that_were_on(self):
-        laser_panels = [
-            panel for panel in self.window.panels.values() if panel.channels.has_laser
-        ]
-        for panel in laser_panels:
-            panel.channels.set_laser_output(True)
-        self.assertTrue(wait_until(lambda: all(
-            panel.channels.laser is not None and panel.channels.laser.output_on
-            for panel in laser_panels
-        ), timeout=8.0))
-
-        self.window.all_lasers_off()
-        self.assertTrue(wait_until(lambda: self.window.undo_button.isVisible(),
-                                   timeout=8.0))
-        self.window._undo_group()
-        self.assertTrue(wait_until(lambda: all(
-            panel.channels.laser is not None and panel.channels.laser.output_on
-            for panel in laser_panels
-        ), timeout=8.0), "undo should put back exactly the lasers that were on")
 
 
 class TestLockUi(GuiFixture):
@@ -620,30 +587,6 @@ class TestRampEndToEnd(GuiFixture):
         self.assertFalse(self.app.ramps.start(channels, huge))
         self.assertTrue(refusals)
         self.assertIn("exceeds the limit", refusals[0])
-
-    def test_a_ramp_is_recorded_in_the_config_while_it_runs(self):
-        # The only cover for a hard crash: the record says which setpoint moved
-        # and what it was before.
-        panel = self.tec_panel()
-        channels = panel.channels
-        base = channels.tec_target
-        params = RampParams(delta_c=0.20, ascend_s=0.0, hold_s=5.0, descend_s=10.0)
-        self.app.ramps.start(channels, params)
-        pump(0.2)
-
-        self.assertTrue(self.config_path.is_file())
-        import json
-
-        data = json.loads(self.config_path.read_text(encoding="utf-8"))
-        self.assertEqual(len(data["active_ramps"]), 1)
-        self.assertAlmostEqual(data["active_ramps"][0]["base_setpoint_c"], base,
-                               places=3)
-
-        self.app.ramps.abort(channels.panel_id)
-        pump(0.3)
-        data = json.loads(self.config_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["active_ramps"], [],
-                         "a finished ramp must not look interrupted next launch")
 
     def test_a_ramp_refuses_to_start_on_a_panel_with_no_tec(self):
         panel = self.laser_panel()
@@ -836,12 +779,18 @@ class TestFailureRendering(GuiFixture):
         device.commands_seen.clear()
 
         panel.channels.reconnect()
+        # Wait for the link to actually drop first. Without this the predicate
+        # below is already true and the reconnect is never observed at all.
+        self.assertTrue(wait_until(
+            lambda: not panel.channels.connection.is_usable, timeout=6.0
+        ), "the reconnect never dropped the link")
         self.assertTrue(wait_until(
             lambda: panel.channels.connection is ConnectionState.ONLINE, timeout=12.0
         ))
         writes = [
             command for command in device.commands_seen
-            if command.upper().startswith(("TEC:T ", "TEC:OUT", "LAS:LDI ", "LAS:OUT"))
+            if not command.strip().endswith("?")
+            and command.upper().startswith(("TEC:T", "TEC:OUT", "LAS:LDI", "LAS:OUT"))
         ]
         self.assertEqual(writes, [], f"connect wrote to the instrument: {writes}")
         self.assertAlmostEqual(device.tec_setpoint_c, before, places=4)

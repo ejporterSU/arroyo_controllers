@@ -24,6 +24,7 @@ class TestConnectionState(unittest.TestCase):
             ConnectionState.OPENING,
             ConnectionState.IDENTIFYING,
             ConnectionState.FAULT,
+            ConnectionState.STANDBY,
         ):
             self.assertFalse(state.is_usable, state)
 
@@ -31,6 +32,14 @@ class TestConnectionState(unittest.TestCase):
         self.assertTrue(ConnectionState.OPENING.is_settling)
         self.assertTrue(ConnectionState.IDENTIFYING.is_settling)
         self.assertFalse(ConnectionState.ONLINE.is_settling)
+        # A park is not a connection attempt in progress: nothing is coming.
+        self.assertFalse(ConnectionState.STANDBY.is_settling)
+
+    def test_only_standby_is_parked(self):
+        self.assertTrue(ConnectionState.STANDBY.is_parked)
+        for state in ConnectionState:
+            if state is not ConnectionState.STANDBY:
+                self.assertFalse(state.is_parked, state)
 
 
 class TestTempLimits(unittest.TestCase):
@@ -38,21 +47,6 @@ class TestTempLimits(unittest.TestCase):
         self.assertTrue(TempLimits(5.0, 45.0).known)
         self.assertFalse(TempLimits(None, 45.0).known)
         self.assertFalse(TempLimits().known)
-
-    def test_clamp_with_margin(self):
-        limits = TempLimits(low_c=5.0, high_c=45.0)
-        self.assertAlmostEqual(limits.clamp(50.0, margin_c=0.05), 44.95)
-        self.assertAlmostEqual(limits.clamp(0.0, margin_c=0.05), 5.05)
-        self.assertAlmostEqual(limits.clamp(24.0, margin_c=0.05), 24.0)
-
-    def test_clamp_with_unknown_limits_is_a_no_op(self):
-        self.assertAlmostEqual(TempLimits().clamp(1000.0), 1000.0)
-
-    def test_contains(self):
-        limits = TempLimits(low_c=5.0, high_c=45.0)
-        self.assertTrue(limits.contains(24.0))
-        self.assertFalse(limits.contains(45.0, margin_c=0.05))
-        self.assertFalse(limits.contains(4.9))
 
 
 class TestTecState(unittest.TestCase):
@@ -77,16 +71,6 @@ class TestTecState(unittest.TestCase):
         self.assertFalse(TecState(mode="R").controllable)
         self.assertFalse(TecState(mode="ITE").controllable)
         self.assertFalse(TecState(mode=None).controllable)
-
-    def test_drive_fraction_shows_a_railed_tec(self):
-        self.assertAlmostEqual(TecState(ite_a=2.0, ite_limit_a=4.0).drive_fraction, 0.5)
-        self.assertAlmostEqual(TecState(ite_a=-4.0, ite_limit_a=4.0).drive_fraction, 1.0)
-        self.assertAlmostEqual(TecState(ite_a=9.0, ite_limit_a=4.0).drive_fraction, 1.0)
-        self.assertIsNone(TecState(ite_a=1.0).drive_fraction)
-        self.assertIsNone(TecState(ite_limit_a=4.0).drive_fraction)
-
-    def test_drive_fraction_with_zero_limit_does_not_divide_by_zero(self):
-        self.assertIsNone(TecState(ite_a=1.0, ite_limit_a=0.0).drive_fraction)
 
     def test_age_and_staleness(self):
         state = TecState(temp_c=24.0, t_mono=100.0)

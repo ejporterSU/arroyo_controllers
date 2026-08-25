@@ -14,11 +14,9 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from .config import ActiveRamp
 from .device import ChannelSet
 from .ramp import RampParams, RampPhase, TemperatureRamp, validate
 
@@ -52,22 +50,19 @@ class RampService(QObject):
     """Owns every in-progress ramp. One timer for all of them."""
 
     progress = Signal(object)  # RampProgress
-    started = Signal(str)  # panel_id
     finished = Signal(str, str)  # panel_id, reason
     refused = Signal(str, str)  # panel_id, why
     stranded = Signal(str, float)  # panel_id, base setpoint we could not confirm
 
-    def __init__(self, parent=None, *, clock=time.monotonic, persist=None):
+    def __init__(self, parent=None, *, clock=time.monotonic):
         super().__init__(parent)
         self._clock = clock
         # Called synchronously whenever the set of active ramps changes, so a
         # crash cannot leave a setpoint stranded with no record of where it came
         # from. Deliberately not debounced.
-        self._persist = persist
 
         self._ramps: dict[str, TemperatureRamp] = {}
         self._channels: dict[str, ChannelSet] = {}
-        self._records: dict[str, ActiveRamp] = {}
 
         self._timer = QTimer(self)
         self._timer.setInterval(TICK_MS)
@@ -85,17 +80,6 @@ class RampService(QObject):
 
     def running_panel_ids(self) -> list[str]:
         return list(self._ramps)
-
-    def ramp(self, panel_id: str) -> TemperatureRamp | None:
-        return self._ramps.get(panel_id)
-
-    def active_records(self) -> list[ActiveRamp]:
-        """For writing into the config file."""
-        return list(self._records.values())
-
-    # ------------------------------------------------------------------
-    # Starting and stopping
-    # ------------------------------------------------------------------
 
     def start(self, channels: ChannelSet, params: RampParams) -> bool:
         """Begin a ramp. Returns False (and emits ``refused``) if it may not run."""
@@ -124,7 +108,6 @@ class RampService(QObject):
         base = channels.tec_target
         reason = validate(
             base, params, channels.tec_limits,
-            soft_min_c=channels.soft_min_c, soft_max_c=channels.soft_max_c,
         )
         if reason is not None:
             self.refused.emit(panel_id, reason)
@@ -134,24 +117,15 @@ class RampService(QObject):
         now = self._clock()
         ramp = TemperatureRamp(
             base, params, channels.tec_limits, now,
-            soft_min_c=channels.soft_min_c, soft_max_c=channels.soft_max_c,
         )
         self._ramps[panel_id] = ramp
         self._channels[panel_id] = channels
-        self._records[panel_id] = ActiveRamp(
-            panel_id=panel_id,
-            base_setpoint_c=base,
-            started_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            nickname=channels.name,
-        )
         channels.ramp_active = True
-        self._save()
 
         log.info(
             "%s: ramp start base=%.3f delta=%+.3f hold=%.1fs descend=%.1fs",
             panel_id, base, params.delta_c, params.hold_s, params.descend_s,
         )
-        self.started.emit(panel_id)
         if not self._timer.isActive():
             self._timer.start()
         self._tick_one(panel_id, now)
@@ -180,14 +154,6 @@ class RampService(QObject):
             restored[panel_id] = ramp.base_setpoint_c
             self.abort(panel_id, reason)
         return restored
-
-    def forget(self, panel_id: str) -> None:
-        """Drop a ramp without writing anything, e.g. when a panel is removed."""
-        self._retire(panel_id, "panel removed")
-
-    # ------------------------------------------------------------------
-    # The tick
-    # ------------------------------------------------------------------
 
     def _tick_all(self) -> None:
         now = self._clock()
@@ -263,19 +229,11 @@ class RampService(QObject):
 
     def _retire(self, panel_id: str, reason: str) -> None:
         self._ramps.pop(panel_id, None)
-        self._records.pop(panel_id, None)
         channels = self._channels.pop(panel_id, None)
         if channels is not None:
             channels.ramp_active = False
-        self._save()
         if not self._ramps:
             self._timer.stop()
         log.info("%s: ramp finished (%s)", panel_id, reason)
         self.finished.emit(panel_id, reason)
 
-    def _save(self) -> None:
-        if self._persist is not None:
-            try:
-                self._persist(self.active_records())
-            except Exception:  # pragma: no cover - persistence must not break a ramp
-                log.exception("could not record active ramps")

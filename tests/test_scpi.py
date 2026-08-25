@@ -80,7 +80,6 @@ class TestCommandBuilders(unittest.TestCase):
             scpi.TEC_MODE_Q,
             scpi.TEC_OUT_Q,
             scpi.TEC_ITE_MEAS,
-            scpi.TEC_ITE_SET_Q,
             scpi.TEC_V_MEAS,
             scpi.TEC_LIM_THI_Q,
             scpi.TEC_LIM_TLO_Q,
@@ -147,18 +146,6 @@ class TestParseFloat(unittest.TestCase):
         # plausible wrong number, which is the worst possible failure.
         self.assertIsNone(scpi.parse_float("24.5,5.0"))
 
-
-class TestParseFloats(unittest.TestCase):
-    def test_valid(self):
-        self.assertEqual(scpi.parse_floats("32,0.031,0"), [32.0, 0.031, 0.0])
-        self.assertEqual(scpi.parse_floats(" 1.0 , 2.0 "), [1.0, 2.0])
-        self.assertEqual(scpi.parse_floats("5"), [5.0])
-
-    def test_invalid(self):
-        self.assertIsNone(scpi.parse_floats(""))
-        self.assertIsNone(scpi.parse_floats(None))
-        self.assertIsNone(scpi.parse_floats("1.0,abc"))
-        self.assertIsNone(scpi.parse_floats("1.0,"))
 
 
 class TestParseBool(unittest.TestCase):
@@ -343,3 +330,65 @@ class TestParseIdn(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestParseIdnDocumentedFormat(unittest.TestCase):
+    """The space-separated form the manual documents and hardware actually sends.
+
+    Fixtures are real replies. `HARDWARE` came off an Arroyo 4205-DR on COM5, and
+    it is the case that used to parse with an empty serial -- which silently
+    disabled the wrong-instrument guard, since that guard reads
+    ``if expected_serial and info.serial``.
+    """
+
+    HARDWARE = "Arroyo 4205-DR 230423052 v2.21 253"
+
+    def test_the_real_reply_yields_every_field(self):
+        info = scpi.parse_idn(self.HARDWARE)
+        self.assertTrue(info.is_arroyo)
+        self.assertEqual(info.vendor, "Arroyo")
+        self.assertEqual(info.model_raw, "4205-DR")
+        self.assertEqual(info.model_number, "4205-DR")
+        self.assertEqual(info.label, "4205-DR")
+        self.assertEqual(info.serial, "230423052")
+        self.assertEqual(info.firmware, "v2.21")
+
+    def test_a_4000_series_is_current_only(self):
+        # Straight from the model number, with no probe: asking this unit for a
+        # temperature is what produced E-998 "Not supported".
+        self.assertEqual(scpi.parse_idn(self.HARDWARE).caps, scpi.CAPS_LASER)
+
+    def test_the_build_number_is_not_mistaken_for_anything(self):
+        info = scpi.parse_idn(self.HARDWARE)
+        self.assertNotIn("253", info.serial)
+        self.assertNotIn("253", info.model_raw)
+
+    def test_a_descriptive_name_is_absorbed_into_the_model(self):
+        # An invented serial is worse than a missing one: the guard would compare
+        # against it and refuse a good instrument.
+        info = scpi.parse_idn("Arroyo 6305 ComboSource 63A-0001 v3.10 253")
+        self.assertEqual(info.model_raw, "6305 ComboSource")
+        self.assertEqual(info.serial, "63A-0001")
+        self.assertEqual(info.caps, scpi.CAPS_COMBO)
+
+    def test_missing_trailing_fields_are_empty_not_wrong(self):
+        info = scpi.parse_idn("Arroyo 4205-DR")
+        self.assertEqual(info.model_raw, "4205-DR")
+        self.assertEqual(info.serial, "")
+        self.assertEqual(info.firmware, "")
+
+    def test_the_comma_form_still_parses(self):
+        info = scpi.parse_idn("Arroyo Instruments,5305 TECSource,SN123,v3.1")
+        self.assertEqual(info.model_raw, "5305 TECSource")
+        self.assertEqual(info.serial, "SN123")
+        self.assertEqual(info.caps, scpi.CAPS_TEC)
+
+    def test_a_non_arroyo_reply_is_not_claimed(self):
+        info = scpi.parse_idn("Keithley 2400 12345 A01")
+        self.assertFalse(info.is_arroyo)
+
+    def test_multi_word_vendor_still_finds_the_model(self):
+        info = scpi.parse_idn("Arroyo Instruments 5305 SN9 v1.0 7")
+        self.assertEqual(info.vendor, "Arroyo Instruments")
+        self.assertEqual(info.model_raw, "5305")
+        self.assertEqual(info.serial, "SN9")

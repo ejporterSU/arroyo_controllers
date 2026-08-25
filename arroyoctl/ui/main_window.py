@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import time
 
-from PySide6.QtCore import QEvent, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QKeyCombination, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFrame,
@@ -30,6 +30,7 @@ from ..device import ChannelSet
 from ..ramp import RampParams
 from ..rampservice import RampService
 from ..state import ConnectionState
+from .console import WireConsole
 from .panel import DevicePanel
 from .ramp_popup import RampPopup
 from .style import Metrics, Palette, repolish, set_text_if_changed
@@ -38,7 +39,6 @@ log = logging.getLogger(__name__)
 
 # How long to wait for a global laser-off to take effect before reporting on it.
 GROUP_VERIFY_MS = 1500
-UNDO_WINDOW_MS = 6000
 
 
 class MainWindow(QMainWindow):
@@ -70,8 +70,6 @@ class MainWindow(QMainWindow):
         self._locked = config.ui.locked
         self._last_activated = 0.0
         self._sticky_until = 0.0
-        self._undo_state: dict[str, bool] | None = None
-        self._group_prior: dict[str, bool] = {}
         self._popup: RampPopup | None = None
 
         title = "Arroyo Panel"
@@ -86,9 +84,9 @@ class MainWindow(QMainWindow):
         root.setSpacing(0)
 
         self._build_sim_banner(root)
-        self._build_recovery_banner(root)
         self._build_toolbar(root)
         self._build_grid(root)
+        self._build_console(root)
         self._build_shortcuts()
 
         self.ramps.progress.connect(self._on_ramp_progress)
@@ -101,7 +99,6 @@ class MainWindow(QMainWindow):
         self._status_timer.timeout.connect(self._update_status)
         self._status_timer.start()
 
-        self.set_always_on_top(config.ui.always_on_top)
         self.set_locked(self._locked)
 
     # ------------------------------------------------------------------
@@ -116,27 +113,6 @@ class MainWindow(QMainWindow):
         self.sim_banner.setAlignment(Qt.AlignCenter)
         self.sim_banner.setVisible(self._simulated)
         root.addWidget(self.sim_banner)
-
-    def _build_recovery_banner(self, root: QVBoxLayout) -> None:
-        self.recovery_banner = QWidget(self)
-        self.recovery_banner.setObjectName("recoveryBanner")
-        row = QHBoxLayout(self.recovery_banner)
-        row.setContentsMargins(6, 3, 6, 3)
-        row.setSpacing(6)
-        self.recovery_text = QLabel("", self.recovery_banner)
-        self.recovery_text.setWordWrap(True)
-        row.addWidget(self.recovery_text, 1)
-        self.recovery_restore = QToolButton(self.recovery_banner)
-        self.recovery_restore.setText("Restore")
-        self.recovery_restore.setObjectName("icon")
-        row.addWidget(self.recovery_restore)
-        dismiss = QToolButton(self.recovery_banner)
-        dismiss.setText("Dismiss")
-        dismiss.setObjectName("icon")
-        dismiss.clicked.connect(self.recovery_banner.hide)
-        row.addWidget(dismiss)
-        self.recovery_banner.hide()
-        root.addWidget(self.recovery_banner)
 
     def _build_toolbar(self, root: QVBoxLayout) -> None:
         m = self._metrics
@@ -167,21 +143,15 @@ class MainWindow(QMainWindow):
         self.all_on_menu.setPopupMode(QToolButton.InstantPopup)
         self.all_on_menu.setFocusPolicy(Qt.NoFocus)
         menu = QMenu(self)
-        menu.addAction("Turn all lasers ON…", self.all_lasers_on)
-        menu.addSeparator()
         menu.addAction("Reconnect everything", self.reconnect_all)
         self.all_on_menu.setMenu(menu)
         row.addWidget(self.all_on_menu)
 
         row.addWidget(self._separator())
 
-        self.columns_button = self._icon_button("▦", "Columns: auto / 1 / 2 / 3")
+        self.columns_button = self._icon_button("▦", "Columns: 1 / 2 / 3")
         self.columns_button.clicked.connect(self._cycle_columns)
         row.addWidget(self.columns_button)
-
-        self.collapse_button = self._icon_button("▤", "Collapse or expand all panels")
-        self.collapse_button.clicked.connect(self._toggle_collapse_all)
-        row.addWidget(self.collapse_button)
 
         row.addWidget(self._separator())
 
@@ -194,17 +164,8 @@ class MainWindow(QMainWindow):
         self.lock_button.toggled.connect(self.set_locked)
         row.addWidget(self.lock_button)
 
-        self.pin_button = self._icon_button("📌", "Keep this window above others")
-        self.pin_button.setCheckable(True)
-        self.pin_button.toggled.connect(self.set_always_on_top)
-        row.addWidget(self.pin_button)
-
         self.setup_button = self._icon_button("⚙", "Devices and settings (Ctrl+D)")
         row.addWidget(self.setup_button)
-
-        if self._simulated and self._sim_registry is not None:
-            self.simdock_button = self._icon_button("🧪", "Simulator controls")
-            row.addWidget(self.simdock_button)
 
         row.addStretch(1)
 
@@ -212,15 +173,6 @@ class MainWindow(QMainWindow):
         self.status.setObjectName("status")
         self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row.addWidget(self.status)
-
-        self.undo_button = QToolButton(self)
-        self.undo_button.setObjectName("icon")
-        self.undo_button.setText("Undo")
-        self.undo_button.setFixedHeight(m.ctrl_h)
-        self.undo_button.setFocusPolicy(Qt.NoFocus)
-        self.undo_button.clicked.connect(self._undo_group)
-        self.undo_button.hide()
-        row.addWidget(self.undo_button)
 
         self.toolbar.setFixedHeight(m.toolbar_h)
         root.addWidget(self.toolbar)
@@ -271,11 +223,39 @@ class MainWindow(QMainWindow):
         self.scroll.setWidget(self.grid_host)
         root.addWidget(self.scroll, 1)
 
+    def _build_console(self, root: QVBoxLayout) -> None:
+        """The wire console, under the grid.
+
+        The scroll area above has the layout stretch, so this keeps its own
+        natural height and collapses to a single header row.
+        """
+        self.console = WireConsole(
+            self._palette,
+            self._metrics,
+            opened=self.config.ui.console_open,
+            parent=self,
+        )
+        self.console.state_changed.connect(self._on_console_state_changed)
+        root.addWidget(self.console)
+
+    def _on_console_state_changed(self) -> None:
+        # Only whether it is open. The polling filter resets each launch on
+        # purpose: it is a debugging mode, not a preference.
+        if self.config.ui.console_open == self.console.opened:
+            return
+        self.config.ui.console_open = self.console.opened
+        self.config_changed.emit()
+
     def _build_shortcuts(self) -> None:
         # A deliberate chord, no confirmation.
         QShortcut(QKeySequence("Ctrl+Shift+O"), self, self.all_lasers_off)
         QShortcut(QKeySequence("Ctrl+L"), self,
                   lambda: self.lock_button.setChecked(not self._locked))
+        QShortcut(
+            QKeySequence(QKeyCombination(Qt.ControlModifier, Qt.Key_QuoteLeft)),
+            self,
+            lambda: self.console.set_opened(not self.console.opened),
+        )
         for index in range(1, 9):
             QShortcut(
                 QKeySequence(f"Ctrl+{index}"), self,
@@ -294,14 +274,13 @@ class MainWindow(QMainWindow):
             tec_steps=tuple(panel_config.tec_nudges_c),
             laser_steps=tuple(panel_config.laser_nudges_ma),
             ramp_params=RampParams.from_config(panel_config.ramp),
-            collapsed=panel_config.collapsed,
             parent=self.grid_host,
         )
         panel.rename_requested.connect(self._on_rename)
         panel.ramp_requested.connect(self._start_ramp)
         panel.ramp_abort_requested.connect(self.ramps.abort)
         panel.ramp_settings_requested.connect(self._open_ramp_popup)
-        panel.collapse_toggled.connect(self._on_collapse_toggled)
+        panel.link_toggle_requested.connect(self._on_link_toggle)
         channels.ack.connect(panel.on_ack)
         self.panels[panel.panel_id] = panel
         return panel
@@ -339,7 +318,7 @@ class MainWindow(QMainWindow):
             self.empty_hint.show()
             return
 
-        columns = self._effective_columns(ordered)
+        columns = max(1, min(self._columns or 1, len(ordered)))
         rows = (len(ordered) + columns - 1) // columns
         for index in range(columns):
             column = QVBoxLayout()
@@ -355,35 +334,6 @@ class MainWindow(QMainWindow):
         for column in self._column_layouts:
             column.addStretch(1)
         self.columns_layout.addStretch(1)
-        self._resize_to_content(columns, rows, ordered)
-
-    def _effective_columns(self, ordered) -> int:
-        if self._columns > 0:
-            return max(1, min(3, self._columns))
-        # Auto: use as few columns as fit inside the available screen height.
-        screen = self.screen()
-        available = screen.availableGeometry().height() if screen else 900
-        budget = max(200, available - self._metrics.toolbar_h - 80)
-        total = sum(
-            panel.sizeHint().height() + self._metrics.gap for panel in ordered
-        ) or 1
-        return max(1, min(3, -(-total // budget)))
-
-    def _resize_to_content(self, columns: int, rows: int, ordered) -> None:
-        m = self._metrics
-        width = columns * m.panel_w + (columns - 1) * m.gap + m.margin * 2 + 4
-        self.grid_host.setMinimumWidth(width)
-        if self.isVisible():
-            return
-        column_heights = [0] * columns
-        for index, panel in enumerate(ordered):
-            column_heights[min(index // rows, columns - 1)] += (
-                panel.sizeHint().height() + m.gap
-            )
-        height = max(column_heights or [0]) + m.toolbar_h + m.margin * 2 + 8
-        if self._simulated:
-            height += self.sim_banner.sizeHint().height()
-        self.resize(width + 10, min(height, 1000))
 
     def _focus_panel(self, position: int) -> None:
         ordered = [
@@ -404,10 +354,8 @@ class MainWindow(QMainWindow):
             self._set_status("no laser outputs to switch", "warn")
             return
 
-        self._group_prior = {}
         for panel in targets:
             laser = panel.channels.laser
-            self._group_prior[panel.panel_id] = bool(laser and laser.output_on)
             panel.channels.panic_laser_off()
 
         log.warning("ALL LASERS OFF issued for %d device(s)", len(targets))
@@ -434,73 +382,12 @@ class MainWindow(QMainWindow):
                              "error")
             for panel in failed:
                 repolish(panel, alarm="true")
-            self.undo_button.hide()
             log.error("ALL LASERS OFF incomplete: %s still on", names)
             return
 
         for panel in targets:
             repolish(panel, alarm="false")
-        self._undo_state = dict(self._group_prior)
         self._set_status(f"{total} laser(s) off", "warn")
-        if any(self._undo_state.values()):
-            self.undo_button.show()
-            QTimer.singleShot(UNDO_WINDOW_MS, self._expire_undo)
-
-    def _undo_group(self) -> None:
-        if not self._undo_state:
-            return
-        restored = 0
-        for panel_id, was_on in self._undo_state.items():
-            panel = self.panels.get(panel_id)
-            if panel is not None and was_on:
-                panel.channels.set_laser_output(True)
-                restored += 1
-        self._undo_state = None
-        self.undo_button.hide()
-        self._set_status(f"restored {restored} laser(s)", "warn")
-
-    def _expire_undo(self) -> None:
-        self._undo_state = None
-        self.undo_button.hide()
-
-    def all_lasers_on(self) -> None:
-        """Never a bare button. Energising several beams at once deserves a list."""
-        targets = [
-            panel for panel in self.panels.values()
-            if panel.channels.has_laser and panel.channels.connection.is_usable
-        ]
-        off = [
-            panel for panel in targets
-            if panel.channels.laser is not None and not panel.channels.laser.output_on
-        ]
-        if not off:
-            self._set_status("every connected laser is already on", "warn")
-            return
-
-        names = "\n".join(
-            f"  • {panel.channels.name or panel.panel_id}" for panel in off
-        )
-        skipped = [
-            panel for panel in self.panels.values()
-            if panel.channels.has_laser and not panel.channels.connection.is_usable
-        ]
-        message = f"Enable {len(off)} laser output(s)?\n\n{names}"
-        if skipped:
-            message += f"\n\n{len(skipped)} device(s) are not connected and will be skipped."
-        if self.ramps.any_running():
-            message += f"\n\n{len(self.ramps.running_panel_ids())} ramp(s) are running."
-
-        box = QMessageBox(self)
-        box.setWindowTitle("Turn lasers on")
-        box.setIcon(QMessageBox.Warning)
-        box.setText(message)
-        box.setStandardButtons(QMessageBox.Cancel | QMessageBox.Yes)
-        box.setDefaultButton(QMessageBox.Cancel)
-        if box.exec() != QMessageBox.Yes:
-            return
-        for panel in off:
-            panel.channels.set_laser_output(True)
-        self._set_status(f"enabling {len(off)} laser(s)", "warn")
 
     def reconnect_all(self) -> None:
         for panel in self.panels.values():
@@ -516,30 +403,12 @@ class MainWindow(QMainWindow):
         self.config.ui.locked = locked
         self.config_changed.emit()
 
-    def set_always_on_top(self, on_top: bool) -> None:
-        self.pin_button.setChecked(on_top)
-        if bool(self.windowFlags() & Qt.WindowStaysOnTopHint) == on_top:
-            self.config.ui.always_on_top = on_top
-            return
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, on_top)
-        if self.isVisible():
-            self.show()  # required on Windows for the flag to take effect
-        self.config.ui.always_on_top = on_top
-        self.config_changed.emit()
-
     def _cycle_columns(self) -> None:
-        self._columns = {0: 1, 1: 2, 2: 3, 3: 0}[self._columns]
+        self._columns = {1: 2, 2: 3, 3: 1}.get(self._columns, 1)
         self.config.ui.columns = self._columns
-        label = "auto" if self._columns == 0 else str(self._columns)
-        self.columns_button.setToolTip(f"Columns: {label} (click to change)")
+        self.columns_button.setToolTip(f"Columns: {self._columns} (click to change)")
         self.reflow()
         self.config_changed.emit()
-
-    def _toggle_collapse_all(self) -> None:
-        collapse = any(not panel.collapsed for panel in self.panels.values())
-        for panel in self.panels.values():
-            panel.set_collapsed(collapse)
-        self.reflow()
 
     # ------------------------------------------------------------------
     # Ramps
@@ -634,27 +503,6 @@ class MainWindow(QMainWindow):
             f"Check the instrument's front panel.",
         )
 
-    def show_recovery(self, records, on_restore) -> None:
-        """A ramp was interrupted by a crash. Offer to put the setpoint back."""
-        if not records:
-            return
-        lines = ", ".join(
-            f"'{record.nickname or record.panel_id}' → {record.base_setpoint_c:.3f} °C"
-            for record in records
-        )
-        self.recovery_text.setText(
-            f"A ramp was interrupted before it finished: {lines}. "
-            f"Restore the original setpoint?"
-        )
-        try:
-            self.recovery_restore.clicked.disconnect()
-        except RuntimeError:
-            pass
-        self.recovery_restore.clicked.connect(
-            lambda: (on_restore(records), self.recovery_banner.hide())
-        )
-        self.recovery_banner.show()
-
     # ------------------------------------------------------------------
     # Status
     # ------------------------------------------------------------------
@@ -668,8 +516,6 @@ class MainWindow(QMainWindow):
             self._sticky_until = time.monotonic() + sticky_s
 
     def _update_status(self) -> None:
-        if self.undo_button.isVisible():
-            return
         if time.monotonic() < self._sticky_until:
             return
         total = len(self.panels)
@@ -684,12 +530,22 @@ class MainWindow(QMainWindow):
             1 for panel in self.panels.values()
             if panel.channels.connection is ConnectionState.DEGRADED
         )
+        # is_parked on the combined state, not channels.parked: for a virtual
+        # combo with one half deliberately off and one half genuinely dropped,
+        # worse() surfaces the drop -- which is the half that needs attention.
+        parked = sum(
+            1 for panel in self.panels.values()
+            if panel.channels.connection.is_parked
+        )
         state = ""
         text = f"{online}/{total}"
+        if parked:
+            text += f" · {parked} off"
         if degraded:
             text += f" · {degraded} stale"
             state = "warn"
-        elif online < total:
+        elif total - online - degraded - parked > 0:
+            # Red only for links that are down without being asked to be.
             state = "error"
         if self.ramps.any_running():
             text += f" · {len(self.ramps.running_panel_ids())} ramping"
@@ -709,12 +565,33 @@ class MainWindow(QMainWindow):
             panel.set_name(name)
         self.config_changed.emit()
 
-    def _on_collapse_toggled(self, panel_id: str, collapsed: bool) -> None:
-        entry = self._panel_config(panel_id)
-        if entry is not None and entry.collapsed != collapsed:
-            entry.collapsed = collapsed
-            self.config_changed.emit()
-        self.reflow()
+    def _on_link_toggle(self, panel_id: str) -> None:
+        """Connect or disconnect one panel's link.
+
+        Disconnecting actually releases the serial port, which is the point: on
+        Windows the port is exclusive, so this is what lets Arroyo's own software
+        take the instrument for a manual tweak.
+        """
+        panel = self.panels.get(panel_id)
+        if panel is None:
+            return
+        channels = panel.channels
+        if channels.parked:
+            channels.connect_link()
+            self._set_status("connecting…", sticky_s=3.0)
+            return
+        if self._locked:
+            self._set_status("locked — unlock to disconnect", "warn", sticky_s=4.0)
+            return
+        if self.ramps.is_running(panel_id):
+            # Going blind mid-ramp would also trip the stranded-setpoint warning,
+            # which is alarming and, for a disconnect the user asked for, untrue.
+            self._set_status(
+                "abort the ramp before disconnecting", "warn", sticky_s=6.0
+            )
+            return
+        channels.disconnect_link()
+        self._set_status("disconnected — port released", sticky_s=6.0)
 
     # ------------------------------------------------------------------
     # Window events
@@ -734,7 +611,3 @@ class MainWindow(QMainWindow):
         """
         return (time.monotonic() - self._last_activated) * 1000.0 < window_ms
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self._columns == 0:
-            self.reflow()

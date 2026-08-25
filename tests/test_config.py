@@ -13,7 +13,6 @@ from pathlib import Path
 
 from arroyoctl import scpi
 from arroyoctl.config import (
-    ActiveRamp,
     AppConfig,
     DeviceConfig,
     PanelConfig,
@@ -137,9 +136,6 @@ class TestRoundTrip(unittest.TestCase):
         original = sample_config()
         original.ui.always_on_top = False
         original.ui.columns = 1
-        original.active_ramps = [
-            ActiveRamp(panel_id="p2", base_setpoint_c=24.5, nickname="MOT slave")
-        ]
         save_config(original, self.path)
 
         loaded, path, note = load_config(self.path)
@@ -156,8 +152,6 @@ class TestRoundTrip(unittest.TestCase):
         self.assertAlmostEqual(loaded.panel("p2").ramp.descend_s, 90.0)
         self.assertTrue(loaded.panel("p2").is_virtual_combo)
         self.assertTrue(loaded.panel("p1").is_real_combo)
-        self.assertEqual(len(loaded.active_ramps), 1)
-        self.assertAlmostEqual(loaded.active_ramps[0].base_setpoint_c, 24.5)
 
     def test_nicknames_survive_a_round_trip(self):
         original = sample_config()
@@ -169,7 +163,6 @@ class TestRoundTrip(unittest.TestCase):
     def test_written_file_is_valid_readable_json(self):
         save_config(sample_config(), self.path)
         data = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(data["schema_version"], 1)
         self.assertIn("devices", data)
         self.assertEqual(data["panels"][0]["tec_device"], "dev-combo-1")
 
@@ -203,7 +196,6 @@ class TestDegradedInput(unittest.TestCase):
 
     def test_missing_file_yields_defaults_without_complaint(self):
         config, path, note = load_config(self.path)
-        self.assertEqual(config.schema_version, 1)
         self.assertEqual(config.panels, [])
         self.assertEqual(note, "")
         self.assertEqual(path, self.path)
@@ -268,15 +260,6 @@ class TestDegradedInput(unittest.TestCase):
         config, _path, note = load_config(self.path)
         self.assertEqual(config.panels, [])
         self.assertIn("unreadable", note)
-
-    def test_single_active_ramp_object_is_accepted_as_a_list(self):
-        self.path.write_text(
-            json.dumps({"active_ramps": {"panel_id": "p1", "base_setpoint_c": 24.5}}),
-            encoding="utf-8",
-        )
-        config, _path, _note = load_config(self.path)
-        self.assertEqual(len(config.active_ramps), 1)
-        self.assertAlmostEqual(config.active_ramps[0].base_setpoint_c, 24.5)
 
     def test_ramp_values_are_bounded(self):
         self.path.write_text(

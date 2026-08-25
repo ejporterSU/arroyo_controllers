@@ -39,11 +39,9 @@ from ..state import STALE_SOFT_S, ConnectionState, LaserState, TecState
 from .style import Metrics, Palette, repolish, set_text_if_changed
 from .widgets import (
     EditableLabel,
-    HealthRail,
     MeasuredLabel,
     NudgePad,
     OutputToggle,
-    ProgressRail,
     RampButton,
     SetpointBox,
     StatusDot,
@@ -52,9 +50,6 @@ from .widgets import (
 
 log = logging.getLogger(__name__)
 
-# A TEC that has not converged for this long, without the error shrinking, is
-# not settling -- it is railed or fighting something.
-STUCK_AFTER_S = 120.0
 
 
 class DevicePanel(QFrame):
@@ -64,8 +59,10 @@ class DevicePanel(QFrame):
     ramp_requested = Signal(str)  # panel_id
     ramp_settings_requested = Signal(str)  # panel_id
     ramp_abort_requested = Signal(str)  # panel_id
-    collapse_toggled = Signal(str, bool)
-    remove_requested = Signal(str)
+    # Connect or disconnect this panel's link. Emitted rather than acted on,
+    # because whether a disconnect is allowed depends on the lock and on whether
+    # a ramp is running -- both of which MainWindow owns, not this widget.
+    link_toggle_requested = Signal(str)  # panel_id
 
     def __init__(
         self,
@@ -76,7 +73,6 @@ class DevicePanel(QFrame):
         tec_steps: tuple[float, ...] = (0.1, 0.01),
         laser_steps: tuple[float, ...] = (1.0, 0.1),
         ramp_params: RampParams | None = None,
-        collapsed: bool = False,
         parent=None,
     ):
         super().__init__(parent)
@@ -86,10 +82,7 @@ class DevicePanel(QFrame):
         self._metrics = metrics
         self._ramp_params = ramp_params or RampParams()
         self._locked = False
-        self._collapsed = collapsed
         self._ramp_running = False
-        self._unsettled_since: float | None = None
-        self._last_abs_delta: float | None = None
         self._tec_pending = False
         self._laser_pending = False
 
@@ -106,14 +99,9 @@ class DevicePanel(QFrame):
         self._build_header(outer)
         self._build_tec_row(outer, tec_steps)
         self._build_laser_row(outer, laser_steps)
-        self._build_collapsed_row(outer)
-
-        self.progress_rail = ProgressRail(palette, self)
-        outer.addWidget(self.progress_rail)
 
         channels.changed.connect(self.refresh)
         channels.clamped.connect(self._on_clamped)
-        self.set_collapsed(collapsed)
         self.refresh()
 
     # ------------------------------------------------------------------
@@ -128,7 +116,9 @@ class DevicePanel(QFrame):
         row.setSpacing(m.gap)
 
         self.dot = StatusDot(self._palette, m.dot, self)
-        self.dot.clicked.connect(self.channels.reconnect)
+        self.dot.clicked.connect(
+            lambda: self.link_toggle_requested.emit(self.panel_id)
+        )
         row.addWidget(self.dot)
 
         self.name_label = EditableLabel(self._display_name(), self)
@@ -165,19 +155,21 @@ class DevicePanel(QFrame):
             "Abort ramp", lambda: self.ramp_abort_requested.emit(self.panel_id)
         )
         menu.addSeparator()
+        self._action_link = menu.addAction(
+            "Disconnect (release port)",
+            lambda: self.link_toggle_requested.emit(self.panel_id),
+        )
         menu.addAction("Reconnect", self.channels.reconnect)
         menu.addAction("Identify (beep)", self.channels.identify)
-        menu.addSeparator()
-        self._action_collapse = menu.addAction(
-            "Collapse", lambda: self.set_collapsed(not self._collapsed)
-        )
         menu.aboutToShow.connect(self._sync_menu)
         return menu
 
     def _sync_menu(self) -> None:
         self._action_abort.setEnabled(self._ramp_running)
         self._action_ramp.setEnabled(self.channels.has_tec)
-        self._action_collapse.setText("Expand" if self._collapsed else "Collapse")
+        self._action_link.setText(
+            "Connect" if self.channels.parked else "Disconnect (release port)"
+        )
 
     def _build_tec_row(self, outer: QVBoxLayout, steps: tuple[float, ...]) -> None:
         m = self._metrics
@@ -190,9 +182,6 @@ class DevicePanel(QFrame):
         row = QHBoxLayout(self.tec_row)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(m.gap)
-
-        self.tec_rail = HealthRail(self._palette, m.rail, self)
-        row.addWidget(self.tec_rail)
 
         chip = QLabel("T", self)
         chip.setObjectName("chip")
@@ -252,9 +241,6 @@ class DevicePanel(QFrame):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(m.gap)
 
-        self.laser_rail = HealthRail(self._palette, m.rail, self)
-        row.addWidget(self.laser_rail)
-
         chip = QLabel("I", self)
         chip.setObjectName("chip")
         chip.setFixedWidth(m.unit_w)
@@ -293,18 +279,6 @@ class DevicePanel(QFrame):
         self.laser_row.setFixedHeight(m.row_h_las)
         outer.addWidget(self.laser_row)
 
-    def _build_collapsed_row(self, outer: QVBoxLayout) -> None:
-        m = self._metrics
-        self.collapsed_row = QWidget(self)
-        row = QHBoxLayout(self.collapsed_row)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(m.gap)
-        self.collapsed_summary = QLabel("", self)
-        self.collapsed_summary.setObjectName("badge")
-        row.addWidget(self.collapsed_summary, 1)
-        self.collapsed_row.hide()
-        outer.addWidget(self.collapsed_row)
-
     # ------------------------------------------------------------------
     # External control
     # ------------------------------------------------------------------
@@ -314,32 +288,9 @@ class DevicePanel(QFrame):
         self._locked = locked
         self.refresh()
 
-    def set_collapsed(self, collapsed: bool) -> None:
-        self._collapsed = collapsed
-        if self.channels.has_tec:
-            self.tec_row.setVisible(not collapsed)
-        if self.channels.has_laser:
-            self.laser_row.setVisible(not collapsed)
-        self.collapsed_row.setVisible(collapsed)
-        self.menu_button.setVisible(True)
-        self.adjustSize()
-        self.updateGeometry()
-        self.collapse_toggled.emit(self.panel_id, collapsed)
-        self.refresh()
-
-    @property
-    def collapsed(self) -> bool:
-        return self._collapsed
-
     def set_ramp_params(self, params: RampParams) -> None:
         self._ramp_params = params
         self._update_ramp_tooltip()
-
-    def set_nudge_steps(self, tec_steps, laser_steps) -> None:
-        if self.channels.has_tec:
-            self.tec_nudge.set_steps(tuple(tec_steps), decimals=2)
-        if self.channels.has_laser:
-            self.laser_nudge.set_steps(tuple(laser_steps), decimals=1)
 
     def set_name(self, name: str) -> None:
         self.channels.name = name
@@ -351,8 +302,6 @@ class DevicePanel(QFrame):
             return
         self._ramp_running = True
         self.ramp_button.set_running(True, progress.fraction)
-        self.progress_rail.set_fraction(progress.fraction)
-        self.progress_rail.show()
 
         # The header's model/port slot is not needed during a ramp, and it is the
         # best-placed text in the panel for this.
@@ -379,17 +328,11 @@ class DevicePanel(QFrame):
     def on_ramp_finished(self) -> None:
         self._ramp_running = False
         self.ramp_button.set_running(False)
-        self.progress_rail.hide()
         repolish(self.badge, ramping="false")
         if self.channels.has_tec:
             self.tec_setpoint.setReadOnly(False)
             self.tec_setpoint.setToolTip("")
         self.refresh()
-
-    def flash_rejected(self, channel: str) -> None:
-        box = self._box_for(channel)
-        if box is not None:
-            repolish(box, state="rejected")
 
     def show_ramp_refusal(self, reason: str) -> None:
         """A ramp would not have done what was asked. Say why, in place."""
@@ -414,8 +357,6 @@ class DevicePanel(QFrame):
             self._render_tec(channels.tec, channels.tec_connection, now)
         if channels.has_laser:
             self._render_laser(channels.laser, channels.laser_connection, now)
-        if self._collapsed:
-            self._render_collapsed(now)
 
     def _display_name(self) -> str:
         if self.channels.name:
@@ -429,6 +370,8 @@ class DevicePanel(QFrame):
     def _dot_state(self, connection: ConnectionState, age: float | None) -> str:
         if connection is ConnectionState.FAULT:
             return StatusDot.FAULT
+        if connection.is_parked:
+            return StatusDot.STANDBY
         if not connection.is_usable:
             return StatusDot.OFFLINE
         if age is not None and age > STALE_SOFT_S:
@@ -467,11 +410,14 @@ class DevicePanel(QFrame):
 
         if connection is ConnectionState.FAULT:
             set_text_if_changed(self.badge, "fault")
-            repolish(self.badge, fault="true", ramping="false")
+            repolish(self.badge, fault="true", ramping="false", parked="false")
+        elif connection.is_parked:
+            set_text_if_changed(self.badge, "disconnected")
+            repolish(self.badge, fault="false", ramping="false", parked="true")
         elif not connection.is_usable:
             label = "connecting…" if connection.is_settling else "no response"
             set_text_if_changed(self.badge, label)
-            repolish(self.badge, fault="true", ramping="false")
+            repolish(self.badge, fault="true", ramping="false", parked="false")
         else:
             infos = channels.idns
             if channels.link == "virtual" and len(infos) == 2:
@@ -481,7 +427,7 @@ class DevicePanel(QFrame):
             else:
                 text = channels.ports[0] if channels.ports else ""
             set_text_if_changed(self.badge, text)
-            repolish(self.badge, fault="false", ramping="false")
+            repolish(self.badge, fault="false", ramping="false", parked="false")
 
     def _tooltip(self) -> str:
         channels = self.channels
@@ -513,15 +459,26 @@ class DevicePanel(QFrame):
                 lines.append(f"current limit {laser.limit_ma:.1f} {laser.units}")
             if laser.volt_v is not None:
                 lines.append(f"forward voltage {laser.volt_v:.2f} V")
-        if channels.tec is None and channels.laser is None:
+        if channels.tec is None and channels.laser is None and not channels.parked:
             lines.append("waiting for the first readback")
+        # Prepended, so the dot's action is the first thing read.
+        lines.insert(0, "")
+        lines.insert(
+            0,
+            "click the dot to connect"
+            if channels.parked
+            else "click the dot to disconnect and release the port",
+        )
+        if channels.parked:
+            lines.insert(
+                0, "disconnected by you — the port is free for other software"
+            )
         return "\n".join(lines)
 
     def _render_tec(self, tec: TecState | None, connection: ConnectionState,
                     now: float) -> None:
         dead = tec is None or not connection.is_usable or tec.is_stale(now)
         age = tec.age(now) if tec is not None else None
-        self.tec_rail.set_state(self._dot_state(connection, age))
 
         if self._ramp_running:
             return
@@ -569,9 +526,9 @@ class DevicePanel(QFrame):
         else:
             self.tec_setpoint.setToolTip("")
 
-        self._render_settling(tec, age or 0.0, now)
+        self._render_settling(tec, age or 0.0)
 
-    def _render_settling(self, tec: TecState, age: float, now: float) -> None:
+    def _render_settling(self, tec: TecState, age: float) -> None:
         """Quiet when normal, loud when not."""
         delta = tec.delta_c
         if age > STALE_SOFT_S:
@@ -585,34 +542,19 @@ class DevicePanel(QFrame):
             return
 
         if tec.settled:
-            self._unsettled_since = None
-            self._last_abs_delta = None
             repolish(self.tec_meas, state="ok")
             repolish(self.tec_delta, state="ok")
             set_text_if_changed(self.tec_delta, "")
             return
 
-        # Not converging is a different problem from still converging: a TEC
-        # railed at its current limit will sit like this forever, and that is
-        # invisible unless it is called out.
-        if self._unsettled_since is None:
-            self._unsettled_since = now
-            self._last_abs_delta = abs(delta)
-        stuck = False
-        if now - self._unsettled_since > STUCK_AFTER_S:
-            previous = self._last_abs_delta
-            stuck = previous is not None and abs(delta) >= previous - 0.005
-        self._last_abs_delta = min(self._last_abs_delta or abs(delta), abs(delta))
-
-        repolish(self.tec_meas, state="stuck" if stuck else "settling")
-        repolish(self.tec_delta, state="stuck" if stuck else "ok")
+        repolish(self.tec_meas, state="settling")
+        repolish(self.tec_delta, state="ok")
         set_text_if_changed(self.tec_delta, f"{delta:+.2f}")
 
     def _render_laser(self, laser: LaserState | None, connection: ConnectionState,
                       now: float) -> None:
         dead = laser is None or not connection.is_usable or laser.is_stale(now)
         age = laser.age(now) if laser is not None else None
-        self.laser_rail.set_state(self._dot_state(connection, age))
 
         if dead:
             set_text_if_changed(self.laser_meas, format_value(None, 2, 3))
@@ -649,18 +591,6 @@ class DevicePanel(QFrame):
             self.laser_setpoint.setToolTip("")
 
         repolish(self.laser_meas, state="stale" if (age or 0) > STALE_SOFT_S else "ok")
-
-    def _render_collapsed(self, now: float) -> None:
-        parts = []
-        tec = self.channels.tec
-        if tec is not None:
-            parts.append(f"{format_value(tec.temp_c, 3, 2)} °C")
-            parts.append("TEC" + ("▮ON" if tec.output_on else " off"))
-        laser = self.channels.laser
-        if laser is not None:
-            parts.append(f"{format_value(laser.current_ma, 2, 3)} {laser.units}")
-            parts.append("LAS" + ("▮ON" if laser.output_on else " off"))
-        set_text_if_changed(self.collapsed_summary, "   ".join(parts))
 
     # ------------------------------------------------------------------
     # Input handling

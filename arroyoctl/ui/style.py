@@ -60,38 +60,15 @@ DARK = Palette(
     toggle_on_text="#10120f",
 )
 
-LIGHT = Palette(
-    window="#f2f3f5",
-    panel="#ffffff",
-    panel_alt="#f7f8fa",
-    border="#c8ccd2",
-    text="#1c1e21",
-    dim="#5d646e",
-    field="#ffffff",
-    field_disabled="#eceef1",
-    green="#12864a",
-    amber="#a86500",
-    red="#c62828",
-    blue="#1667c8",
-    hatch="#e4e6ea",
-    toggle_on_text="#ffffff",
-)
+
+def palette_for(theme: str = "dark") -> Palette:
+    """The palette. Dark only -- a light theme existed but nothing selected it."""
+    return DARK
 
 
-def palette_for(theme: str) -> Palette:
-    return LIGHT if theme == "light" else DARK
-
-
-# ----------------------------------------------------------------------
-# Metrics
-# ----------------------------------------------------------------------
-
-# Monospace is not cosmetic here. Proportional digits have varying advance
-# widths, so a value refreshing twice a second visibly shimmers and its decimal
-# point walks left and right. Consolas ships with Windows 11 and guarantees
-# tabular figures.
 MONO_FAMILIES = ("Consolas", "Cascadia Mono", "DejaVu Sans Mono", "Courier New")
 UI_FAMILIES = ("Segoe UI", "Inter", "Helvetica Neue")
+
 
 
 @dataclass(frozen=True)
@@ -115,7 +92,6 @@ class Metrics:
     row_h_tec: int
     row_h_las: int
     panel_w: int
-    collapsed_h: int
     toggle_w: int
     icon_btn: int
     toolbar_h: int
@@ -155,7 +131,7 @@ def mono_family() -> str:
     return _pick_family(MONO_FAMILIES, "monospace")
 
 
-def build_metrics(scale_percent: int = 100, density: str = "compact") -> Metrics:
+def build_metrics(scale_percent: int = 100) -> Metrics:
     """Derive every size from the fonts, so one scale knob rescales the app.
 
     Each element is measured against the *widest string it will ever show*, and
@@ -164,12 +140,11 @@ def build_metrics(scale_percent: int = 100, density: str = "compact") -> Metrics
     wide; sizing it from the contents makes it exactly as small as the fonts
     allow and guarantees nothing overflows.
     """
-    comfortable = density == "comfortable"
     scale = max(50, min(200, scale_percent)) / 100.0
-    base_pt = (9.5 if comfortable else 8.5) * scale
-    small_pt = base_pt - (1.0 if comfortable else 1.5)
+    base_pt = 8.5 * scale
+    small_pt = base_pt - 1.5
     setpoint_pt = base_pt + 0.5
-    meas_pt = base_pt + (3.0 if comfortable else 2.5)
+    meas_pt = base_pt + 2.5
 
     ui, mono = ui_family(), mono_family()
 
@@ -191,12 +166,12 @@ def build_metrics(scale_percent: int = 100, density: str = "compact") -> Metrics
     meas_font.setBold(True)
     fmm = QFontMetrics(meas_font)
 
-    gap = 4 if comfortable else 3
-    margin = 4 if comfortable else 3
+    gap = 3
+    margin = 3
     rail = 3
 
-    ctrl_h = round(height * (1.75 if comfortable else 1.55))
-    nudge_h = max(11, height - (0 if comfortable else 2))
+    ctrl_h = round(height * 1.55)
+    nudge_h = max(11, height - 2)
     # "-0.10" is the widest nudge label.
     nudge_w = fms.horizontalAdvance("−0.10") + 6
     # Widest setpoint either row will show: "-00.000" degC or "0000.00" mA.
@@ -251,13 +226,12 @@ def build_metrics(scale_percent: int = 100, density: str = "compact") -> Metrics
         row_h_tec=max(ctrl_h + 3, nudge_h * 2 + 3),
         row_h_las=max(ctrl_h + 2, nudge_h * 2 + 3),
         panel_w=panel_w,
-        collapsed_h=round(height * 1.7),
         toggle_w=toggle_w,
         icon_btn=icon_btn,
         toolbar_h=ctrl_h + 6,
         margin=margin,
         gap=gap,
-        row_gap=3 if comfortable else 2,
+        row_gap=2,
     )
 
 
@@ -314,6 +288,9 @@ def stylesheet(palette: Palette, metrics: Metrics) -> str:
     QLabel#badge {{ color: {p.dim}; font-size: {m.small_pt:.1f}pt; }}
     QLabel#badge[ramping="true"] {{ color: {p.amber}; font-weight: 600; }}
     QLabel#badge[fault="true"] {{ color: {p.red}; }}
+    /* Deliberately off the port: dimmed and italic, never red -- this is a
+       state the operator chose, not a failure to report. */
+    QLabel#badge[parked="true"] {{ color: {p.dim}; font-style: italic; }}
     QLabel#chip {{ color: {p.dim}; font-size: {m.small_pt:.1f}pt; }}
     QLabel#unit {{ color: {p.dim}; font-size: {m.small_pt:.1f}pt; }}
 
@@ -325,7 +302,6 @@ def stylesheet(palette: Palette, metrics: Metrics) -> str:
         color: {p.text};
     }}
     QLabel#meas[state="settling"] {{ color: {p.amber}; }}
-    QLabel#meas[state="stuck"]    {{ color: {p.red}; }}
     QLabel#meas[state="stale"]    {{ color: {p.dim}; font-style: italic; }}
     QLabel#meas[state="dead"]     {{ color: {p.dim}; }}
 
@@ -429,6 +405,20 @@ def stylesheet(palette: Palette, metrics: Metrics) -> str:
     QLabel#status[state="warn"]  {{ color: {p.amber}; }}
     QLabel#status[state="error"] {{ color: {p.red}; font-weight: 600; }}
 
+    /* ---- wire console ---- */
+    QFrame#console {{
+        background: {p.panel};
+        border-top: 1px solid {p.border};
+    }}
+    QWidget#consoleHeader {{ background: {p.panel_alt}; }}
+    QPlainTextEdit#consoleBody {{
+        background: {p.window};
+        color: {p.text};
+        border: none;
+        selection-background-color: {p.blue};
+    }}
+    QCheckBox {{ color: {p.dim}; font-size: {m.small_pt:.1f}pt; }}
+
     QLabel#simBanner {{
         background: {p.amber};
         color: #17130a;
@@ -524,5 +514,3 @@ def set_text_if_changed(label, text: str) -> None:
         label.setText(text)
 
 
-def color(value: str) -> QColor:
-    return QColor(value)

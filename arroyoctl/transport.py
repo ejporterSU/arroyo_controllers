@@ -34,9 +34,9 @@ from serial import SerialException
 
 from . import scpi
 from .ports import SerialLike
+from .state import WIRE_RX, WIRE_TX
 
 log = logging.getLogger(__name__)
-wire_log = logging.getLogger("arroyoctl.wire")
 
 
 class TransportError(Exception):
@@ -84,7 +84,7 @@ class SerialTransport:
         write_timeout: float = 0.5,
         retries: int = 1,
         clock=time.monotonic,
-        log_wire: bool = False,
+        wire_hook=None,
     ) -> None:
         self._factory = factory
         self.port = port
@@ -93,13 +93,15 @@ class SerialTransport:
         self.write_timeout = write_timeout
         self.retries = max(0, retries)
         self._clock = clock
-        self._log_wire = log_wire
+        # Called as (direction, text) for every line in either direction. A
+        # plain callable rather than a signal, so this module stays Qt-free and
+        # directly testable -- which is what the transport tests depend on.
+        self._wire_hook = wire_hook
 
         self._ser: SerialLike | None = None
         self.consecutive_failures = 0
         self.desyncs = 0
         self.retried = 0
-        self.latencies: deque[float] = deque(maxlen=200)
 
     # ------------------------------------------------------------------
     # Connection
@@ -240,16 +242,23 @@ class SerialTransport:
     # Internals
     # ------------------------------------------------------------------
 
+    def _wire(self, direction: str, text: str) -> None:
+        """Report one line to the console hook.
+
+        Every byte this app sends passes through here, which is what makes the
+        console an audit rather than a sample.
+        """
+        if self._wire_hook is not None:
+            self._wire_hook(direction, text)
+
     def _require_open(self) -> None:
         if not self.is_open:
             raise TransportClosed(f"{self.port} is not open")
 
     def _transact(self, command: str) -> str:
         self._require_open()
-        started = self._clock()
         self._tx_line(command)
         reply = self._read_line(command)
-        self.latencies.append(self._clock() - started)
         self.consecutive_failures = 0
         return reply
 
@@ -269,8 +278,7 @@ class SerialTransport:
                     "desync on %s: discarding %r before %r", self.port, junk, command
                 )
             payload = command.strip().encode("ascii", errors="replace") + scpi.TERMINATOR
-            if self._log_wire:
-                wire_log.debug("%s >> %s", self.port, command.strip())
+            self._wire(WIRE_TX, command.strip())
             self._ser.write(payload)
         except SerialException as exc:
             self._fail_io(exc)
@@ -286,15 +294,13 @@ class SerialTransport:
             # Either nothing came back, or the reply was cut off. Both mean the
             # value is unknown; returning the fragment would risk showing half
             # a number as if it were a reading.
-            if self._log_wire:
-                wire_log.debug("%s << <timeout> %r", self.port, raw)
+            self._wire(WIRE_RX, f"<timeout> {raw!r}")
             raise TransportTimeout(
                 f"no complete reply to {command!r} on {self.port} "
                 f"within {self.read_timeout}s (got {raw!r})"
             )
         text = raw[: -len(scpi.TERMINATOR)].decode("ascii", errors="replace").strip()
-        if self._log_wire:
-            wire_log.debug("%s << %s", self.port, text)
+        self._wire(WIRE_RX, text)
         return text
 
     def _fail_io(self, exc: BaseException) -> None:
@@ -307,23 +313,6 @@ class SerialTransport:
     # Diagnostics, used by --scan-only at hardware bring-up
     # ------------------------------------------------------------------
 
-    def latency_stats(self) -> dict[str, float] | None:
-        """Round-trip latency summary, or None if nothing has been measured.
-
-        Worth reading at bring-up: a median above ~50 ms means the FTDI port's
-        Latency Timer is still at its 16 ms default and should be set to 1 ms in
-        Device Manager. That single driver setting is the biggest real-world
-        performance fix for FTDI-based instruments.
-        """
-        if not self.latencies:
-            return None
-        samples = list(self.latencies)
-        return {
-            "count": float(len(samples)),
-            "min_ms": min(samples) * 1000.0,
-            "median_ms": median(samples) * 1000.0,
-            "max_ms": max(samples) * 1000.0,
-        }
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         state = "open" if self.is_open else "closed"

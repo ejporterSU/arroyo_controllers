@@ -97,9 +97,6 @@ def validate(
     base_setpoint_c: float | None,
     params: RampParams,
     limits: TempLimits = TempLimits(),
-    *,
-    soft_min_c: float | None = None,
-    soft_max_c: float | None = None,
 ) -> str | None:
     """Pre-flight check. Returns None if the ramp may start, else why not.
 
@@ -114,7 +111,7 @@ def validate(
         return "return time must be greater than zero"
 
     peak = base_setpoint_c + params.delta_c
-    low, high = effective_range(limits, soft_min_c=soft_min_c, soft_max_c=soft_max_c)
+    low, high = effective_range(limits)
     if high is not None and peak > high:
         return (
             f"peak {peak:.2f} C exceeds the limit of {high:.2f} C; "
@@ -134,37 +131,12 @@ def validate(
 
 def effective_range(
     limits: TempLimits,
-    *,
-    soft_min_c: float | None = None,
-    soft_max_c: float | None = None,
 ) -> tuple[float | None, float | None]:
-    """Intersect hardware limits (less a margin) with per-panel soft limits."""
+    """Hardware limits, less a margin that absorbs rounding."""
     low = limits.low_c + LIMIT_MARGIN_C if limits.low_c is not None else None
     high = limits.high_c - LIMIT_MARGIN_C if limits.high_c is not None else None
-    if soft_min_c is not None:
-        low = soft_min_c if low is None else max(low, soft_min_c)
-    if soft_max_c is not None:
-        high = soft_max_c if high is None else min(high, soft_max_c)
     return low, high
 
-
-def suggest_delta(
-    base_setpoint_c: float,
-    params: RampParams,
-    limits: TempLimits = TempLimits(),
-    *,
-    soft_min_c: float | None = None,
-    soft_max_c: float | None = None,
-) -> float:
-    """The largest delta in the requested direction that would fit."""
-    low, high = effective_range(limits, soft_min_c=soft_min_c, soft_max_c=soft_max_c)
-    if params.delta_c >= 0:
-        if high is None:
-            return params.delta_c
-        return max(0.0, high - base_setpoint_c)
-    if low is None:
-        return params.delta_c
-    return min(0.0, low - base_setpoint_c)
 
 
 class TemperatureRamp:
@@ -176,15 +148,10 @@ class TemperatureRamp:
         params: RampParams,
         limits: TempLimits = TempLimits(),
         now: float = 0.0,
-        *,
-        soft_min_c: float | None = None,
-        soft_max_c: float | None = None,
     ) -> None:
         self.base_setpoint_c = float(base_setpoint_c)
         self.params = params
         self.limits = limits
-        self.soft_min_c = soft_min_c
-        self.soft_max_c = soft_max_c
 
         self._t0 = now
         self._phase = RampPhase.ASCEND if params.ascend_s > 0 else RampPhase.HOLD
@@ -258,7 +225,7 @@ class TemperatureRamp:
             # The restore write is never clamped and never quantized. The base
             # setpoint was read back from the instrument, so it is by definition
             # a value the instrument accepts -- whereas the effective range can
-            # have tightened since the ramp started (a soft limit edited
+            # have tightened since the ramp started (limits re-read
             # mid-session), and clamping here would strand the setpoint at the
             # new bound instead of returning the laser to its lock point.
             value = self.base_setpoint_c
@@ -317,15 +284,6 @@ class TemperatureRamp:
         self._last_written = None
         return self.tick(now)
 
-    def with_params(self, params: RampParams) -> "TemperatureRamp":  # pragma: no cover
-        """A copy of this ramp restarted with different parameters."""
-        return TemperatureRamp(
-            self.base_setpoint_c, params, self.limits, self._t0,
-            soft_min_c=self.soft_min_c, soft_max_c=self.soft_max_c,
-        )
-
-    # -- geometry -------------------------------------------------------
-
     def _target_at(self, elapsed: float) -> tuple[float, RampPhase]:
         params = self.params
         ascend = max(0.0, params.ascend_s)
@@ -357,7 +315,7 @@ class TemperatureRamp:
 
     def _clamp(self, celsius: float) -> float:
         low, high = effective_range(
-            self.limits, soft_min_c=self.soft_min_c, soft_max_c=self.soft_max_c
+            self.limits
         )
         value = celsius
         if high is not None:

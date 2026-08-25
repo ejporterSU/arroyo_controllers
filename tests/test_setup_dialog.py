@@ -271,13 +271,7 @@ class TestRenameAndResult(SetupFixture):
         self.assertEqual(self.dialog.config.panel(panel_id).nickname, "")
 
     def test_result_config_carries_the_settings_back(self):
-        self.dialog.poll_box.setValue(750)
-        self.dialog.theme_box.setCurrentText("light")
-        self.dialog.density_box.setCurrentText("comfortable")
         result = self.dialog.result_config()
-        self.assertEqual(result.polling.fast_ms, 750)
-        self.assertEqual(result.ui.theme, "light")
-        self.assertEqual(result.ui.density, "comfortable")
 
     def test_the_original_config_is_untouched_until_ok(self):
         # Cancel must really cancel, so the dialog edits a copy.

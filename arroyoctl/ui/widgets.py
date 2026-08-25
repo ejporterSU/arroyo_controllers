@@ -31,10 +31,14 @@ class StatusDot(QWidget):
     """Link indicator. Painted, not a unicode bullet in a label.
 
     States are distinguished by *fill topology* as well as by hue -- filled,
-    ringed, hollow, slashed -- because this design is green-and-red heavy and
-    roughly 8% of men have some red/green deficiency. A virtual combo paints two
-    half-discs, so a single degraded link shows you which of its two instruments
-    stopped answering.
+    ringed, hollow, barred, slashed -- because this design is green-and-red heavy
+    and roughly 8% of men have some red/green deficiency. A virtual combo paints
+    two half-discs, so a single degraded link shows you which of its two
+    instruments stopped answering.
+
+    Clicking it disconnects the link, or reconnects one that is parked. STANDBY
+    is barred rather than slashed so that "I released this port" never reads as
+    the red slash of "this instrument is broken".
     """
 
     clicked = Signal()
@@ -43,6 +47,7 @@ class StatusDot(QWidget):
     STALE = "stale"
     OFFLINE = "offline"
     FAULT = "fault"
+    STANDBY = "standby"
 
     def __init__(self, palette: Palette, size: int, parent=None):
         super().__init__(parent)
@@ -74,6 +79,7 @@ class StatusDot(QWidget):
             self.STALE: self._palette.amber,
             self.OFFLINE: self._palette.dim,
             self.FAULT: self._palette.red,
+            self.STANDBY: self._palette.dim,
         }.get(state, self._palette.dim))
 
     def paintEvent(self, _event):
@@ -118,6 +124,18 @@ class StatusDot(QWidget):
             painter.drawPath(path)
             if state == self.FAULT:
                 painter.drawLine(rect.bottomLeft(), rect.topRight())
+            elif state == self.STANDBY:
+                # Horizontal, so it stays distinct from FAULT's diagonal even at
+                # the 9-13 px this is actually drawn at. Clipped to its own half,
+                # so one parked instrument in a virtual combo cannot look like
+                # both of them are off.
+                middle = rect.center().y()
+                left, right = rect.left() + 1.0, rect.right() - 1.0
+                if half == "left":
+                    right = rect.center().x()
+                elif half == "right":
+                    left = rect.center().x()
+                painter.drawLine(QPointF(left, middle), QPointF(right, middle))
 
 
 # ----------------------------------------------------------------------
@@ -180,10 +198,6 @@ class SetpointBox(QDoubleSpinBox):
         finally:
             self._quiet = False
         self._committed_value = value
-
-    @property
-    def committed_value(self) -> float:
-        return self._committed_value
 
     def mark_committed(self, value: float) -> None:
         self._committed_value = value
@@ -292,18 +306,6 @@ class NudgePad(QWidget):
             self._buttons.append(button)
 
         self.setFixedSize(metrics.nudge_pad_w, metrics.nudge_pad_h)
-
-    def set_steps(self, steps: tuple[float, ...], decimals: int = 2) -> None:
-        coarse, fine = (steps + (0.1, 0.01))[:2]
-        for button, delta in zip(self._buttons, (+coarse, +fine, -coarse, -fine)):
-            sign = "+" if delta > 0 else "−"
-            button.setText(f"{sign}{abs(delta):.{decimals}f}".rstrip("0").rstrip("."))
-            button.setToolTip(f"step by {delta:+.{decimals}f}")
-            try:
-                button.clicked.disconnect()
-            except RuntimeError:  # pragma: no cover - nothing connected
-                pass
-            button.clicked.connect(lambda _checked=False, d=delta: self.nudged.emit(d))
 
     def setEnabled(self, enabled: bool) -> None:  # noqa: N802 - Qt naming
         super().setEnabled(enabled)
@@ -529,64 +531,6 @@ class MeasuredLabel(QLabel):
         self.setText("--.---")
 
 
-class ProgressRail(QWidget):
-    """A 2 px bar on the panel's bottom edge showing ramp progress.
-
-    On the border, so it costs no layout space at all, and visible from across
-    the room.
-    """
-
-    def __init__(self, palette: Palette, parent=None):
-        super().__init__(parent)
-        self._palette = palette
-        self._fraction = 0.0
-        self.setFixedHeight(2)
-        self.hide()
-
-    def set_fraction(self, fraction: float) -> None:
-        fraction = max(0.0, min(1.0, fraction))
-        if abs(fraction - self._fraction) < 0.004:
-            return
-        self._fraction = fraction
-        self.update()
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(self._palette.hatch))
-        width = int(self.width() * self._fraction)
-        if width:
-            painter.fillRect(0, 0, width, self.height(), QColor(self._palette.amber))
-        painter.end()
-
-
-class HealthRail(QWidget):
-    """A 3 px coloured strip beside a row, standing in for a group box border.
-
-    One rail spanning both rows means a real combo; two independently coloured
-    rails mean a virtual combo whose halves can fail separately.
-    """
-
-    def __init__(self, palette: Palette, width: int, parent=None):
-        super().__init__(parent)
-        self._palette = palette
-        self._color = palette.dim
-        self.setFixedWidth(width)
-
-    def set_state(self, state: str) -> None:
-        color = {
-            StatusDot.OK: self._palette.green,
-            StatusDot.STALE: self._palette.amber,
-            StatusDot.OFFLINE: self._palette.dim,
-            StatusDot.FAULT: self._palette.red,
-        }.get(state, self._palette.dim)
-        if color != self._color:
-            self._color = color
-            self.update()
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(self._color))
-        painter.end()
 
 
 def format_value(value: float | None, decimals: int, width: int = 0) -> str:

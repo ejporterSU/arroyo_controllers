@@ -38,6 +38,7 @@ class ConnectionState(Enum):
     ONLINE = "online"
     DEGRADED = "degraded"  # answering, but losing some replies
     FAULT = "fault"  # identified, but unusable (e.g. no subsystem responds)
+    STANDBY = "standby"  # off the port on purpose; will not auto-reconnect
 
     @property
     def is_usable(self) -> bool:
@@ -48,6 +49,16 @@ class ConnectionState(Enum):
     def is_settling(self) -> bool:
         """Is a connection attempt in progress?"""
         return self in (ConnectionState.OPENING, ConnectionState.IDENTIFYING)
+
+    @property
+    def is_parked(self) -> bool:
+        """Off the port on purpose, as opposed to having lost it.
+
+        Kept distinct from DISCONNECTED because the two need different
+        behaviour -- a park has no reconnect backoff -- and because "you turned
+        it off" and "the cable fell out" must never look the same.
+        """
+        return self is ConnectionState.STANDBY
 
 
 @dataclass(frozen=True)
@@ -60,22 +71,6 @@ class TempLimits:
     @property
     def known(self) -> bool:
         return self.low_c is not None and self.high_c is not None
-
-    def clamp(self, celsius: float, margin_c: float = 0.0) -> float:
-        """Clamp to the known limits, keeping ``margin_c`` away from each."""
-        value = celsius
-        if self.high_c is not None:
-            value = min(value, self.high_c - margin_c)
-        if self.low_c is not None:
-            value = max(value, self.low_c + margin_c)
-        return value
-
-    def contains(self, celsius: float, margin_c: float = 0.0) -> bool:
-        if self.high_c is not None and celsius > self.high_c - margin_c:
-            return False
-        if self.low_c is not None and celsius < self.low_c + margin_c:
-            return False
-        return True
 
 
 @dataclass(frozen=True)
@@ -113,13 +108,6 @@ class TecState:
         a laser -- so the UI disables the field instead.
         """
         return self.mode == "T"
-
-    @property
-    def drive_fraction(self) -> float | None:
-        """|ITE| as a fraction of the current limit. 1.0 means railed."""
-        if self.ite_a is None or not self.ite_limit_a:
-            return None
-        return min(1.0, abs(self.ite_a) / self.ite_limit_a)
 
     def age(self, now: float) -> float:
         return max(0.0, now - self.t_mono)
@@ -214,3 +202,45 @@ class CommandAck:
     confirmed: bool = True
     actual: float | bool | None = None
     message: str = ""
+
+
+# Wire-console line kinds. Kept as short sigils because the console renders them
+# verbatim: at a glance the shape of the left-hand column tells you what
+# happened, without depending on colour.
+WIRE_TX = ">>"  # a command leaving for the instrument
+WIRE_RX = "<<"  # a reply arriving
+WIRE_LINK = "--"  # a connection-state transition
+WIRE_ERROR = "!!"  # a transport failure or an instrument error string
+WIRE_OK = "ok"  # a command confirmed by readback
+WIRE_BAD = "no"  # a command that went out but was not confirmed
+
+
+@dataclass(frozen=True)
+class WireEvent:
+    """One line for the wire console.
+
+    ``when`` is stamped where the event happens, not where it is displayed. The
+    hop to the GUI thread is a queued signal, so under exactly the load you
+    would be debugging it can be delivered late -- and a console whose
+    timestamps drift when things get busy is worse than no console at all.
+    """
+
+    port: str
+    device_id: str
+    direction: str  # one of the WIRE_* sigils above
+    text: str
+    when: float = 0.0
+
+    @property
+    def is_query(self) -> bool:
+        """A read, as opposed to something that changes the instrument."""
+        return self.direction == WIRE_TX and self.text.rstrip().endswith("?")
+
+    @property
+    def is_poll_traffic(self) -> bool:
+        """Routine chatter: queries and their replies.
+
+        This is what the console hides by default. Roughly 20 lines a second
+        per device, which would bury the handful of lines that actually matter.
+        """
+        return self.direction == WIRE_RX or self.is_query

@@ -97,19 +97,6 @@ class TestHappyPath(TransportFixture):
         self.transport.write(scpi.tec_set_temp(26.25))
         self.assertAlmostEqual(self.transport.query_float(scpi.TEC_T_SET_Q), 26.25, places=3)
 
-    def test_latency_stats_are_recorded(self):
-        for _ in range(5):
-            self.transport.query(scpi.TEC_T_SET_Q)
-        stats = self.transport.latency_stats()
-        self.assertEqual(stats["count"], 5.0)
-        self.assertGreater(stats["median_ms"], 0.0)
-        self.assertLessEqual(stats["min_ms"], stats["median_ms"])
-        self.assertLessEqual(stats["median_ms"], stats["max_ms"])
-
-    def test_latency_stats_is_none_before_any_transaction(self):
-        fresh = SerialTransport(lambda port, **kw: None, "SIM9")
-        self.assertIsNone(fresh.latency_stats())
-
     def test_successful_query_clears_the_failure_counter(self):
         self.device.faults.drop_next = 2  # exhausts one attempt plus the retry
         with self.assertRaises(TransportTimeout):
@@ -473,3 +460,41 @@ class TestPortFiltering(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWireHook(TransportFixture):
+    """The hook the wire console feeds on.
+
+    It sits on the single function every byte passes through, so proving it sees
+    both directions is what makes the console an audit rather than a sample.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.seen: list[tuple[str, str]] = []
+        self.transport._wire_hook = lambda direction, text: self.seen.append(
+            (direction, text)
+        )
+
+    def test_it_reports_both_directions_of_a_query(self):
+        self.transport.query(scpi.TEC_OUT_Q)
+        self.assertEqual(self.seen, [(">>", scpi.TEC_OUT_Q), ("<<", "1")])
+
+    def test_it_reports_a_write_with_no_reply(self):
+        self.transport.write(scpi.tec_set_temp(25.0))
+        self.assertEqual(self.seen, [(">>", "TEC:T 25.000")])
+
+    def test_a_set_and_verify_reports_the_write_then_the_readback(self):
+        self.transport.set_and_verify(
+            scpi.tec_set_temp(26.0), scpi.TEC_T_SET_Q, 26.0, scpi.TEMP_TOLERANCE_C
+        )
+        self.assertEqual(
+            [entry[0] for entry in self.seen], [">>", ">>", "<<"]
+        )
+        self.assertEqual(self.seen[0][1], "TEC:T 26.000")
+
+    def test_nothing_is_reported_without_a_hook(self):
+        # The default must stay zero-cost: no hook, no work, no surprises.
+        self.transport._wire_hook = None
+        self.transport.query(scpi.TEC_OUT_Q)
+        self.assertEqual(self.seen, [])

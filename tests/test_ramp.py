@@ -16,7 +16,6 @@ from arroyoctl.ramp import (
     RampPhase,
     TemperatureRamp,
     effective_range,
-    suggest_delta,
     validate,
 )
 from arroyoctl.state import TempLimits
@@ -77,16 +76,6 @@ class TestEffectiveRange(unittest.TestCase):
         self.assertAlmostEqual(low, 5.0 + LIMIT_MARGIN_C)
         self.assertAlmostEqual(high, 45.0 - LIMIT_MARGIN_C)
 
-    def test_soft_limits_can_only_tighten(self):
-        low, high = effective_range(WIDE, soft_min_c=18.0, soft_max_c=32.0)
-        self.assertAlmostEqual(low, 18.0)
-        self.assertAlmostEqual(high, 32.0)
-
-    def test_soft_limits_wider_than_hardware_are_ignored(self):
-        low, high = effective_range(WIDE, soft_min_c=-40.0, soft_max_c=200.0)
-        self.assertAlmostEqual(low, 5.0 + LIMIT_MARGIN_C)
-        self.assertAlmostEqual(high, 45.0 - LIMIT_MARGIN_C)
-
     def test_unknown_limits_stay_unknown(self):
         self.assertEqual(effective_range(TempLimits()), (None, None))
 
@@ -129,11 +118,6 @@ class TestValidate(unittest.TestCase):
         self.assertIsNotNone(reason)
         self.assertIn("below the limit", reason)
 
-    def test_soft_limits_are_honoured(self):
-        self.assertIsNotNone(
-            validate(BASE, RampParams(delta_c=0.30), WIDE, soft_max_c=24.50)
-        )
-
     def test_peak_exactly_at_the_effective_limit_is_allowed(self):
         limits = TempLimits(low_c=5.0, high_c=BASE + 0.30 + LIMIT_MARGIN_C)
         self.assertIsNone(validate(BASE, RampParams(delta_c=0.30), limits))
@@ -141,24 +125,6 @@ class TestValidate(unittest.TestCase):
     def test_unknown_limits_do_not_block_a_ramp(self):
         self.assertIsNone(validate(BASE, RampParams(), TempLimits()))
 
-
-class TestSuggestDelta(unittest.TestCase):
-    def test_suggests_the_largest_upward_delta_that_fits(self):
-        limits = TempLimits(low_c=5.0, high_c=24.60)
-        self.assertAlmostEqual(
-            suggest_delta(BASE, RampParams(delta_c=0.30), limits), 0.15, places=6
-        )
-
-    def test_suggests_the_largest_downward_delta_that_fits(self):
-        limits = TempLimits(low_c=24.30, high_c=45.0)
-        self.assertAlmostEqual(
-            suggest_delta(BASE, RampParams(delta_c=-0.30), limits), -0.05, places=6
-        )
-
-    def test_unknown_limits_leave_the_delta_alone(self):
-        self.assertAlmostEqual(
-            suggest_delta(BASE, RampParams(delta_c=0.30), TempLimits()), 0.30
-        )
 
 
 class TestGeometry(unittest.TestCase):
@@ -276,13 +242,15 @@ class TestCompletion(unittest.TestCase):
                                    msg=f"base {base} not restored exactly")
 
     def test_a_base_outside_the_effective_range_is_still_restored_exactly(self):
-        # Realistic case: a soft limit is tightened while a ramp is running, so
-        # the base setpoint now sits outside the range we would allow. It came
-        # from the instrument, so restoring it must not be clamped -- clamping
-        # would leave the laser parked at the new bound instead of its lock point.
+        # A base setpoint can sit outside the range we would allow a *new* value
+        # to be set to -- the limits are re-read from the instrument as it runs,
+        # and the margin subtracted from them moves the edge inward. The base came
+        # from the instrument, so restoring it must not be clamped: clamping would
+        # leave the laser parked at the bound instead of at its lock point.
+        excludes_base = TempLimits(low_c=BASE + 0.10, high_c=45.0)
         ramp = TemperatureRamp(
             BASE, RampParams(delta_c=0.20, ascend_s=0.0, hold_s=0.0, descend_s=10.0),
-            WIDE, 0.0, soft_min_c=BASE + 0.10,
+            excludes_base, 0.0,
         )
         commands = run_to_end(ramp)
         self.assertAlmostEqual(commands[-1][1].setpoint, BASE, places=9)

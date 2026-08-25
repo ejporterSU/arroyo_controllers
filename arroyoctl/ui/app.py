@@ -30,18 +30,16 @@ log = logging.getLogger(__name__)
 CONFIG_SAVE_DEBOUNCE_MS = 1000
 # Generous, because it is a hard cap rather than a delay: the wait ends as soon
 # as every restore is acknowledged, which normally takes ~200 ms.
-SHUTDOWN_RESTORE_TIMEOUT_MS = 4000
+SHUTDOWN_RESTORE_MS = 400
 
 
 class Application:
     """Holds the wiring so nothing has to be a module-level global."""
 
     def __init__(self, args, config: AppConfig, config_path, backend, note: str):
-        self.args = args
         self.config = config
         self.config_path = config_path
         self.backend = backend
-        self.note = note
 
         self.qt = QApplication.instance() or QApplication(sys.argv)
         self.qt.setApplicationName("Arroyo Panel")
@@ -51,23 +49,21 @@ class Application:
         font.setPointSizeF(config.ui.ui_scale * 8.5 / 100.0)
         self.qt.setFont(font)
 
-        self.palette = palette_for(config.ui.theme)
-        self.metrics = build_metrics(config.ui.ui_scale, config.ui.density)
+        self.palette = palette_for()
+        self.metrics = build_metrics(config.ui.ui_scale)
         self.qt.setStyleSheet(stylesheet(self.palette, self.metrics))
 
         self.proxies: dict[str, DeviceProxy] = {}
         self.channel_sets: dict[str, object] = {}
         self._shutting_down = False
 
-        self.ramps = RampService(persist=self._persist_active_ramps)
+        self.ramps = RampService()
         self.window = MainWindow(
             config, self.palette, self.metrics, self.ramps,
             simulated=backend.simulated, sim_registry=backend.registry,
         )
         self.window.config_changed.connect(self._schedule_save)
         self.window.setup_button.clicked.connect(self.open_setup)
-        if hasattr(self.window, "simdock_button"):
-            self.window.simdock_button.clicked.connect(self.open_simdock)
 
         self._save_timer = QTimer(self.window)
         self._save_timer.setSingleShot(True)
@@ -97,7 +93,9 @@ class Application:
         needed = self.config.used_device_ids()
         for entry in self.config.devices:
             if entry.id in needed and entry.enabled:
-                self.proxies[entry.id] = self._make_proxy(entry)
+                proxy = self._make_proxy(entry)
+                proxy.wire.connect(self.window.console.append_event)
+                self.proxies[entry.id] = proxy
 
         for panel_config in self.config.ordered_panels():
             channels = self._make_channels(panel_config)
@@ -129,7 +127,6 @@ class Application:
             write_debounce_ms=transport.write_debounce_ms,
             backoff_s=tuple(transport.reconnect_backoff_s),
             baud=transport.baud,
-            log_wire=transport.wire_log,
         )
 
     def _make_channels(self, panel_config: PanelConfig):
@@ -153,9 +150,6 @@ class Application:
                 panel_config.panel_id, proxy, name, expected
             )
 
-        channels.soft_min_c = panel_config.safety.tec_soft_min_c
-        channels.soft_max_c = panel_config.safety.tec_soft_max_c
-        channels.soft_max_ma = panel_config.safety.laser_soft_max_ma
         return channels
 
     def _expected_caps(self, panel_config: PanelConfig) -> Capabilities:
@@ -186,14 +180,6 @@ class Application:
             self.save_now()
             self.build_devices()
 
-    def open_simdock(self) -> None:
-        from .simdock import SimDock
-
-        if getattr(self, "_simdock", None) is None:
-            self._simdock = SimDock(self.backend.registry, self.window)
-        self._simdock.show()
-        self._simdock.raise_()
-
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
@@ -208,48 +194,6 @@ class Application:
         except OSError as exc:
             log.error("could not save config to %s: %s", self.config_path, exc)
 
-    def _persist_active_ramps(self, records) -> None:
-        """Written synchronously, bypassing the debounce.
-
-        This is the only cover for a hard crash or a power cut, where none of the
-        shutdown code runs: on the next launch the record says which setpoint was
-        moved and what it was before.
-        """
-        self.config.active_ramps = list(records)
-        self.save_now()
-
-    # ------------------------------------------------------------------
-    # Crash recovery
-    # ------------------------------------------------------------------
-
-    def offer_recovery(self) -> None:
-        records = [
-            record for record in self.config.active_ramps
-            if self.config.panel(record.panel_id) is not None
-        ]
-        if not records:
-            if self.config.active_ramps:
-                self.config.active_ramps = []
-                self._schedule_save()
-            return
-        log.warning("%d interrupted ramp(s) found in config", len(records))
-        self.window.show_recovery(records, self._restore_recorded)
-
-    def _restore_recorded(self, records) -> None:
-        for record in records:
-            channels = self.channel_sets.get(record.panel_id)
-            if channels is None:
-                continue
-            if not channels.connection.is_usable:
-                log.warning("%s not connected; cannot restore %.3f",
-                            record.panel_id, record.base_setpoint_c)
-                continue
-            # clamp=False: the recorded value came from the instrument.
-            channels.set_tec_setpoint(record.base_setpoint_c, clamp=False)
-            log.info("restored %s to %.3f", record.panel_id, record.base_setpoint_c)
-        self.config.active_ramps = []
-        self.save_now()
-
     # ------------------------------------------------------------------
     # Shutdown
     # ------------------------------------------------------------------
@@ -258,78 +202,29 @@ class Application:
         """Restore ramp setpoints, save, and stop every worker thread.
 
         Outputs are left as they are, by design. But a ramp moved a setpoint, so
-        the restore is unconditional -- and it waits for the acknowledgement,
-        inside a nested event loop rather than a blocking wait, so paint events
-        still process and the window does not look hung.
+        abort_all writes the original back; the pause after it is for those writes
+        to reach the instruments, since stopping the workers first would discard
+        them. A flat wait rather than matching acknowledgements: the write is one
+        queued transaction, and 400 ms is many times what it takes.
         """
         if self._shutting_down:
             return
         self._shutting_down = True
 
-        running = self.ramps.abort_all(reason="shutdown")
-        if running:
-            log.info("restoring base setpoints for %d ramp(s)", len(running))
-            self._await_restores(running, SHUTDOWN_RESTORE_TIMEOUT_MS)
+        restored = self.ramps.abort_all(reason="shutdown")
+        if restored:
+            log.info("restoring base setpoints for %d ramp(s)", len(restored))
+            loop = QEventLoop()
+            deadline = time.monotonic() + SHUTDOWN_RESTORE_MS / 1000.0
+            while time.monotonic() < deadline:
+                loop.processEvents(QEventLoop.AllEvents, 20)
 
-        self.config.active_ramps = []
         self._save_timer.stop()
         self.save_now()
 
         for proxy in self.proxies.values():
             proxy.stop()
         self.proxies.clear()
-
-    def _await_restores(self, restored: dict, timeout_ms: int) -> None:
-        """Wait for each restore write to be acknowledged, with a hard time cap.
-
-        Waiting on acknowledgements rather than on worker-thread internals keeps
-        this on the right side of the thread boundary -- and a nested event loop
-        rather than a blocking wait means paint events still process, so the
-        window does not look hung while it finishes.
-
-        The acknowledged *value* has to match the base setpoint. A ramp writes a
-        new setpoint several times a second, so an ack that merely says "a
-        temperature write completed" may well belong to the last ramp step rather
-        than to the restore -- and accepting it would let shutdown proceed with the
-        laser still parked at the top of the ramp.
-        """
-        outstanding = dict(restored)
-        connections = []
-
-        def note(ack, panel_id: str) -> None:
-            if ack.tag != "tec_setpoint" or panel_id not in outstanding:
-                return
-            expected = outstanding[panel_id]
-            value = ack.value
-            if isinstance(value, (int, float)) and (
-                abs(float(value) - expected) <= scpi.TEMP_TOLERANCE_C
-            ):
-                del outstanding[panel_id]
-
-        for panel_id in list(outstanding):
-            channels = self.channel_sets.get(panel_id)
-            if channels is None:
-                del outstanding[panel_id]
-                continue
-            handler = (lambda ack, pid=panel_id: note(ack, pid))
-            channels.ack.connect(handler)
-            connections.append((channels, handler))
-
-        loop = QEventLoop()
-        deadline = time.monotonic() + timeout_ms / 1000.0
-        while outstanding and time.monotonic() < deadline:
-            loop.processEvents(QEventLoop.AllEvents, 20)
-
-        for channels, handler in connections:
-            try:
-                channels.ack.disconnect(handler)
-            except (RuntimeError, TypeError):  # pragma: no cover - already gone
-                pass
-        if outstanding:
-            log.warning(
-                "%d setpoint restore(s) were not confirmed before shutdown: %s",
-                len(outstanding), ", ".join(sorted(outstanding)),
-            )
 
     def _on_about_to_quit(self) -> None:
         self.shutdown()
@@ -343,7 +238,6 @@ class Application:
             self.window.restoreGeometry(QByteArray.fromBase64(geometry.encode()))
         self.window.show()
         self.window.reflow()
-        self.offer_recovery()
 
         if not self.config.devices:
             QTimer.singleShot(300, self._first_run_hint)

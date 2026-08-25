@@ -44,12 +44,33 @@ class TestCapabilitiesFromModel(unittest.TestCase):
 
 class TestIdentityAndCommon(unittest.TestCase):
     def test_idn_round_trips_through_the_parser(self):
+        # The reply is the documented "Arroyo Model SN Ver Build" form, and Model
+        # is a bare part number -- real hardware answers "Arroyo 4205-DR
+        # 230423052 v2.21 253", with no marketing name in it. The serial is the
+        # field that matters: an empty one silently disables the
+        # wrong-instrument guard in the worker.
         device = combo()
-        info = scpi.parse_idn(device.handle_line(scpi.IDN, 0.0))
+        reply = device.handle_line(scpi.IDN, 0.0)
+        self.assertNotIn(",", reply, "no Arroyo sends a comma-separated *IDN?")
+        info = scpi.parse_idn(reply)
         self.assertTrue(info.is_arroyo)
-        self.assertEqual(info.model_raw, "6305 ComboSource")
+        self.assertEqual(info.model_raw, "6305")
         self.assertEqual(info.serial, "63A-0001")
+        self.assertEqual(info.firmware, device.firmware)
         self.assertEqual(info.caps, scpi.CAPS_COMBO)
+
+    def test_serial_and_version_have_dedicated_queries(self):
+        device = combo()
+        self.assertEqual(device.handle_line("SN?", 0.0), "63A-0001")
+        self.assertEqual(device.handle_line("VER?", 0.0), device.firmware)
+        self.assertEqual(device.handle_line("EQUIP?", 0.0), "6305")
+
+    def test_local_is_accepted(self):
+        # The command that hands the front panel back on disconnect. Nothing to
+        # observe here beyond it not being rejected as unknown.
+        device = combo()
+        device.handle_line("LOCAL", 0.0)
+        self.assertEqual(device.errors, [])
 
     def test_commands_are_case_insensitive(self):
         device = combo()
@@ -135,7 +156,6 @@ class TestEveryCommandRoundTrips(unittest.TestCase):
             scpi.TEC_T_MEAS,
             scpi.TEC_T_SET_Q,
             scpi.TEC_ITE_MEAS,
-            scpi.TEC_ITE_SET_Q,
             scpi.TEC_V_MEAS,
             scpi.TEC_LIM_THI_Q,
             scpi.TEC_LIM_TLO_Q,
@@ -171,11 +191,11 @@ class TestEveryCommandRoundTrips(unittest.TestCase):
     def test_no_errors_were_queued_by_any_of_it(self):
         for command in (
             scpi.TEC_T_MEAS, scpi.TEC_T_SET_Q, scpi.TEC_MODE_Q, scpi.TEC_OUT_Q,
-            scpi.TEC_ITE_MEAS, scpi.TEC_ITE_SET_Q, scpi.TEC_V_MEAS,
+            scpi.TEC_ITE_MEAS, scpi.TEC_V_MEAS,
             scpi.TEC_LIM_THI_Q, scpi.TEC_LIM_TLO_Q, scpi.TEC_LIM_ITE_Q,
             scpi.LAS_LDI_MEAS, scpi.LAS_LDI_SET_Q, scpi.LAS_LDV_MEAS,
             scpi.LAS_MODE_Q, scpi.LAS_OUT_Q, scpi.LAS_LIM_LDI_Q,
-            scpi.IDN, scpi.RUN_TIME, scpi.BEEP,
+            scpi.IDN, scpi.BEEP,
             scpi.tec_set_temp(24.0), scpi.tec_set_output(True),
             scpi.las_set_current(100.0), scpi.las_set_output(True),
         ):

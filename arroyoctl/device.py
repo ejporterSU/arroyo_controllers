@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal
+from PySide6.QtCore import QMetaObject, QObject, QThread, Qt, Signal
 
 from . import scpi
 from .ioworker import DeviceWorker
@@ -44,8 +44,9 @@ LIMIT_MARGIN_MA = 0.5
 
 # Worst-first, for reporting a pair's combined health.
 _BADNESS = {
-    ConnectionState.FAULT: 5,
-    ConnectionState.DISCONNECTED: 4,
+    ConnectionState.FAULT: 6,
+    ConnectionState.DISCONNECTED: 5,
+    ConnectionState.STANDBY: 4,
     ConnectionState.OPENING: 3,
     ConnectionState.IDENTIFYING: 2,
     ConnectionState.DEGRADED: 1,
@@ -70,6 +71,7 @@ class DeviceProxy(QObject):
     connection_changed = Signal(object, str)
     error = Signal(str)
     identified = Signal(object)  # IdnInfo
+    wire = Signal(object)  # WireEvent, for the console
 
     # Requests, connected to worker slots. Using signals rather than direct
     # calls is what makes the thread hop automatic and safe.
@@ -80,7 +82,8 @@ class DeviceProxy(QObject):
     _request_panic_off = Signal()
     _request_identify = Signal()
     _request_reconnect = Signal()
-    _request_polling = Signal(bool)
+    _request_disconnect = Signal()
+    _request_connect = Signal()
     _request_shutdown = Signal()
 
     def __init__(self, device_id: str, port: str, factory, parent=None, **worker_kwargs):
@@ -100,6 +103,7 @@ class DeviceProxy(QObject):
         self._worker.connection_changed.connect(self.connection_changed)
         self._worker.device_error.connect(self.error)
         self._worker.identified.connect(self.identified)
+        self._worker.wire.connect(self.wire)
 
         self._request_tec_setpoint.connect(self._worker.set_tec_setpoint)
         self._request_laser_current.connect(self._worker.set_laser_current)
@@ -108,7 +112,8 @@ class DeviceProxy(QObject):
         self._request_panic_off.connect(self._worker.panic_laser_off)
         self._request_identify.connect(self._worker.identify)
         self._request_reconnect.connect(self._worker.reconnect)
-        self._request_polling.connect(self._worker.set_polling)
+        self._request_disconnect.connect(self._worker.disconnect_link)
+        self._request_connect.connect(self._worker.connect_link)
         self._request_shutdown.connect(self._worker.shutdown)
 
     # -- lifecycle ------------------------------------------------------
@@ -117,10 +122,23 @@ class DeviceProxy(QObject):
         self._thread.start()
 
     def stop(self, timeout_ms: int = 2000) -> None:
-        """Shut the worker down and join its thread."""
+        """Shut the worker down and join its thread.
+
+        The shutdown is invoked *blocking* rather than emitted as a queued
+        signal, because a queued invocation races quit(): the event loop can exit
+        with the slot still sitting in its queue, so the worker never runs it at
+        all. That was invisible while shutdown only closed a port the OS would
+        close anyway -- it stopped being invisible once shutdown had to send
+        LOCAL to hand the front panel back.
+
+        Bounded, despite blocking: _pump runs exactly one transaction per
+        event-loop turn, so this waits for one transaction at most.
+        """
         if not self._thread.isRunning():
             return
-        self._request_shutdown.emit()
+        QMetaObject.invokeMethod(
+            self._worker, "shutdown", Qt.BlockingQueuedConnection
+        )
         self._thread.quit()
         if not self._thread.wait(timeout_ms):  # pragma: no cover - shutdown race
             log.warning("worker thread for %s did not stop; terminating", self.port)
@@ -160,24 +178,15 @@ class DeviceProxy(QObject):
     def reconnect(self) -> None:
         self._request_reconnect.emit()
 
-    def set_polling(self, enabled: bool) -> None:
-        self._request_polling.emit(bool(enabled))
+    def disconnect_link(self) -> None:
+        self._request_disconnect.emit()
 
-    # -- diagnostics ----------------------------------------------------
+    def connect_link(self) -> None:
+        self._request_connect.emit()
 
-    def diagnostics(self) -> dict:
-        """Link statistics for ``--scan-only`` and ``--headless-monitor``.
-
-        Read-only counters, so reading them from this thread is benign -- but it
-        lives here rather than at the call site so nothing outside this module
-        reaches into the worker.
-        """
-        return {
-            "port": self.port,
-            "latency": self._worker.latency_stats(),
-            "desyncs": self._worker.desyncs,
-            "dropped_rounds": self._worker.dropped_rounds,
-        }
+    @property
+    def parked(self) -> bool:
+        return self._snapshot.connection.is_parked
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"<DeviceProxy {self.device_id} {self.port}>"
@@ -215,10 +224,6 @@ class ChannelSet(QObject):
         self._laser_dirty = False
         self.ramp_active = False
 
-        # Per-panel soft limits from config, always tighter than the hardware's.
-        self.soft_min_c: float | None = None
-        self.soft_max_c: float | None = None
-        self.soft_max_ma: float | None = None
 
     # -- capability -----------------------------------------------------
 
@@ -290,14 +295,10 @@ class ChannelSet(QObject):
     # -- clamping -------------------------------------------------------
 
     def effective_temp_range(self) -> tuple[float | None, float | None]:
-        """The intersection of hardware limits and per-panel soft limits."""
+        """Hardware limits, less a margin that absorbs rounding."""
         limits = self.tec_limits
         low = limits.low_c + LIMIT_MARGIN_C if limits.low_c is not None else None
         high = limits.high_c - LIMIT_MARGIN_C if limits.high_c is not None else None
-        if self.soft_min_c is not None:
-            low = self.soft_min_c if low is None else max(low, self.soft_min_c)
-        if self.soft_max_c is not None:
-            high = self.soft_max_c if high is None else min(high, self.soft_max_c)
         return low, high
 
     def effective_current_max(self) -> float | None:
@@ -305,8 +306,6 @@ class ChannelSet(QObject):
         high = None
         if laser is not None and laser.limit_ma is not None:
             high = laser.limit_ma - LIMIT_MARGIN_MA
-        if self.soft_max_ma is not None:
-            high = self.soft_max_ma if high is None else min(high, self.soft_max_ma)
         return high
 
     def clamp_temp(self, celsius: float) -> tuple[float, bool]:
@@ -391,6 +390,18 @@ class ChannelSet(QObject):
         raise NotImplementedError
 
     def reconnect(self) -> None:
+        raise NotImplementedError
+
+    def disconnect_link(self) -> None:
+        """Release the port(s) and stay off until connect_link()."""
+        raise NotImplementedError
+
+    def connect_link(self) -> None:
+        raise NotImplementedError
+
+    @property
+    def parked(self) -> bool:
+        """True only when every link this panel owns is deliberately off."""
         raise NotImplementedError
 
     # -- subclass hooks -------------------------------------------------
@@ -509,6 +520,16 @@ class SingleDeviceChannels(ChannelSet):
     def reconnect(self) -> None:
         self.proxy.reconnect()
 
+    def disconnect_link(self) -> None:
+        self.proxy.disconnect_link()
+
+    def connect_link(self) -> None:
+        self.proxy.connect_link()
+
+    @property
+    def parked(self) -> bool:
+        return self.proxy.parked
+
 
 class PairedChannels(ChannelSet):
     """A virtual combo: temperature from one unit, current from another.
@@ -605,3 +626,16 @@ class PairedChannels(ChannelSet):
     def reconnect(self) -> None:
         self.tec_proxy.reconnect()
         self.laser_proxy.reconnect()
+
+    def disconnect_link(self) -> None:
+        self.tec_proxy.disconnect_link()
+        self.laser_proxy.disconnect_link()
+
+    def connect_link(self) -> None:
+        self.tec_proxy.connect_link()
+        self.laser_proxy.connect_link()
+
+    @property
+    def parked(self) -> bool:
+        """Both halves, so a half-parked pair parks the rest on the next click."""
+        return self.tec_proxy.parked and self.laser_proxy.parked

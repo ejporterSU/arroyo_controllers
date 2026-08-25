@@ -100,6 +100,10 @@ class ArroyoSim:
         now: float = 0.0,
     ) -> None:
         self.model = model
+        # What goes on the wire. Real instruments report a bare part number
+        # ("4205-DR"), not the marketing name, so the descriptive `model` stays
+        # for this simulator's own capability logic and only this is sent.
+        self.model_number = model.split()[0] if model.split() else model
         self.serial = serial
         self.firmware = firmware
         self.vendor = vendor
@@ -227,7 +231,23 @@ class ArroyoSim:
 
         # Common commands, present on every model.
         if upper == "*IDN?":
-            return f"{self.vendor},{self.model},{self.serial},{self.firmware}"
+            # The documented format, which is what real hardware returns:
+            #   Arroyo Model SN Ver Build      e.g. Arroyo 4205-DR 230423052 v2.21 253
+            # This used to answer with the comma-separated ILX-compatible shape,
+            # which no Arroyo actually sends -- and because every test ran against
+            # that, a parse bug that emptied the serial on real hardware was
+            # invisible here for the life of the project.
+            return f"Arroyo {self.model_number} {self.serial} {self.firmware} 253"
+        if upper == "SN?":
+            return self.serial
+        if upper == "VER?":
+            return self.firmware
+        if upper == "EQUIP?" or upper == "EQUIPMENT?":
+            return self.model_number
+        if upper == "LOCAL":
+            # Hands the front panel back. Nothing to model beyond accepting it:
+            # this simulator has no front panel to unlock.
+            return None
         if upper == "ERRSTR?":
             queued, self.errors = self.errors, []
             return ",".join(queued) if queued else "0"

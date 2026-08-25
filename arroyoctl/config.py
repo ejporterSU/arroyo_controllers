@@ -27,7 +27,6 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
 APP_DIR_NAME = "ArroyoPanel"
 CONFIG_NAME = "config.json"
 
@@ -99,20 +98,19 @@ class UiConfig:
     columns: int = 2  # 0 means auto
     always_on_top: bool = True
     locked: bool = False
-    density: str = "compact"
     ui_scale: int = 100
-    theme: str = "dark"
+    console_open: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> "UiConfig":
         return cls(
             window_geometry_b64=_str(data, "window_geometry_b64"),
-            columns=_int(data, "columns", 2),
+            # 0 used to mean "auto"; there is no auto any more.
+            columns=max(1, min(3, _int(data, "columns", 2))),
             always_on_top=_bool(data, "always_on_top", True),
             locked=_bool(data, "locked", False),
-            density=_str(data, "density", "compact"),
             ui_scale=_int(data, "ui_scale", 100),
-            theme=_str(data, "theme", "dark"),
+            console_open=_bool(data, "console_open", False),
         )
 
 
@@ -146,7 +144,6 @@ class TransportConfig:
         default_factory=lambda: ["USB Serial Port", "Arroyo", "FTDI"]
     )
     extra_ports: list[str] = field(default_factory=list)
-    wire_log: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> "TransportConfig":
@@ -165,7 +162,6 @@ class TransportConfig:
                 ("USB Serial Port", "Arroyo", "FTDI"),
             ),
             extra_ports=_str_list(data, "extra_ports", ()),
-            wire_log=_bool(data, "wire_log", False),
         )
 
     def vids(self) -> list[int]:
@@ -204,23 +200,6 @@ class RampConfig:
                 0.0, _float(data, "min_write_interval_s", 0.25) or 0.0
             ),
             stall_grace_s=max(0.0, _float(data, "stall_grace_s", 30.0) or 0.0),
-        )
-
-
-@dataclass
-class SafetyConfig:
-    """Per-panel soft limits, always tighter than the instrument's own."""
-
-    tec_soft_min_c: float | None = None
-    tec_soft_max_c: float | None = None
-    laser_soft_max_ma: float | None = None
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "SafetyConfig":
-        return cls(
-            tec_soft_min_c=_float(data, "tec_soft_min_c", None),
-            tec_soft_max_c=_float(data, "tec_soft_max_c", None),
-            laser_soft_max_ma=_float(data, "laser_soft_max_ma", None),
         )
 
 
@@ -300,8 +279,6 @@ class PanelConfig:
     tec_nudges_c: list[float] = field(default_factory=lambda: [0.1, 0.01])
     laser_nudges_ma: list[float] = field(default_factory=lambda: [1.0, 0.1])
     ramp: RampConfig = field(default_factory=RampConfig)
-    safety: SafetyConfig = field(default_factory=SafetyConfig)
-    collapsed: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> "PanelConfig":
@@ -316,8 +293,6 @@ class PanelConfig:
             tec_nudges_c=_float_list(data, "tec_nudges_c", (0.1, 0.01)),
             laser_nudges_ma=_float_list(data, "laser_nudges_ma", (1.0, 0.1)),
             ramp=RampConfig.from_dict(_dict(data, "ramp")),
-            safety=SafetyConfig.from_dict(_dict(data, "safety")),
-            collapsed=_bool(data, "collapsed", False),
         )
 
     @property
@@ -353,33 +328,7 @@ class PanelConfig:
 
 
 @dataclass
-class ActiveRamp:
-    """A ramp in progress, recorded so a crash cannot strand a setpoint.
-
-    Written synchronously at ramp start and removed on clean finish. If one of
-    these survives to the next launch, the app offers to restore the recorded
-    base setpoint -- the only cover for a hard crash or power loss, where none of
-    our shutdown code runs.
-    """
-
-    panel_id: str
-    base_setpoint_c: float
-    started_utc: str = ""
-    nickname: str = ""
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "ActiveRamp":
-        return cls(
-            panel_id=_str(data, "panel_id"),
-            base_setpoint_c=_float(data, "base_setpoint_c", 0.0) or 0.0,
-            started_utc=_str(data, "started_utc"),
-            nickname=_str(data, "nickname"),
-        )
-
-
-@dataclass
 class AppConfig:
-    schema_version: int = SCHEMA_VERSION
     backend: str = "hardware"  # "hardware" | "sim"
     sim_roster: str = "mixed3"
     ui: UiConfig = field(default_factory=UiConfig)
@@ -388,7 +337,6 @@ class AppConfig:
     default_ramp: RampConfig = field(default_factory=RampConfig)
     devices: list[DeviceConfig] = field(default_factory=list)
     panels: list[PanelConfig] = field(default_factory=list)
-    active_ramps: list[ActiveRamp] = field(default_factory=list)
 
     # -- lookups --------------------------------------------------------
 
@@ -453,16 +401,7 @@ class AppConfig:
             for entry in data.get("panels", [])
             if isinstance(entry, dict) and _str(entry, "panel_id")
         ]
-        raw_ramps = data.get("active_ramps") or []
-        if isinstance(raw_ramps, dict):
-            raw_ramps = [raw_ramps]
-        ramps = [
-            ActiveRamp.from_dict(entry)
-            for entry in raw_ramps
-            if isinstance(entry, dict) and _str(entry, "panel_id")
-        ]
         return cls(
-            schema_version=_int(data, "schema_version", SCHEMA_VERSION),
             backend=_str(data, "backend", "hardware"),
             sim_roster=_str(data, "sim_roster", "mixed3"),
             ui=UiConfig.from_dict(_dict(data, "ui")),
@@ -471,12 +410,10 @@ class AppConfig:
             default_ramp=RampConfig.from_dict(_dict(data, "default_ramp")),
             devices=devices,
             panels=panels,
-            active_ramps=ramps,
         )
 
     def to_dict(self) -> dict:
         return {
-            "schema_version": SCHEMA_VERSION,
             "backend": self.backend,
             "sim_roster": self.sim_roster,
             "ui": asdict(self.ui),
@@ -494,12 +431,9 @@ class AppConfig:
                     "tec_nudges_c": list(panel.tec_nudges_c),
                     "laser_nudges_ma": list(panel.laser_nudges_ma),
                     "ramp": asdict(panel.ramp),
-                    "safety": asdict(panel.safety),
-                    "collapsed": panel.collapsed,
                 }
                 for panel in self.panels
             ],
-            "active_ramps": [asdict(entry) for entry in self.active_ramps],
         }
 
 

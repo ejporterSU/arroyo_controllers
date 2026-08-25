@@ -38,13 +38,13 @@ from .state import (
     LaserState,
     TecState,
     TempLimits,
+    WIRE_BAD,
+    WIRE_ERROR,
+    WIRE_LINK,
+    WIRE_OK,
+    WireEvent,
 )
-from .transport import (
-    SerialTransport,
-    TransportError,
-    TransportIOError,
-    TransportTimeout,
-)
+from .transport import SerialTransport, TransportError, TransportIOError
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,15 @@ class Job:
     fail_tag: str = field(compare=False, default="")
 
 
+def _ack_value(value) -> str:
+    """Render an ack's readback for the console."""
+    if value is None:
+        return "(unknown)"
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    return f"{value:g}"
+
+
 class DeviceWorker(QObject):
     """Owns the transport for one instrument. Lives on its own QThread."""
 
@@ -83,6 +92,7 @@ class DeviceWorker(QObject):
     connection_changed = Signal(object, str)  # ConnectionState, detail
     device_error = Signal(str)
     identified = Signal(object)  # IdnInfo
+    wire = Signal(object)  # WireEvent, for the console
 
     def __init__(
         self,
@@ -102,7 +112,6 @@ class DeviceWorker(QObject):
         write_debounce_ms: int = 120,
         backoff_s: tuple[float, ...] = DEFAULT_BACKOFF_S,
         baud: int = scpi.BAUD,
-        log_wire: bool = False,
         clock: Callable[[], float] = time.monotonic,
         parent: QObject | None = None,
     ) -> None:
@@ -127,7 +136,7 @@ class DeviceWorker(QObject):
             write_timeout=write_timeout_s,
             retries=retries,
             clock=clock,
-            log_wire=log_wire,
+            wire_hook=self._emit_wire,
         )
 
         self.connection = ConnectionState.DISCONNECTED
@@ -147,10 +156,12 @@ class DeviceWorker(QObject):
         self._seq = 0
         self._pumping = False
         self._shutting_down = False
-        self._polling_enabled = True
+        # Set by disconnect_link(). Distinct from _shutting_down, which is
+        # permanent: this one is cleared again by connect_link(), so the worker
+        # stays alive and reconnectable across as many round trips as you like.
+        self._user_offline = False
         self._reconnect_attempt = 0
         self._snapshot_seq = 0
-        self.dropped_rounds = 0
 
         # Coalesced pending writes: the latest value wins.
         self._pending_tec_setpoint: float | None = None
@@ -224,14 +235,67 @@ class DeviceWorker(QObject):
     def _emit_snapshot(self) -> None:
         self.snapshot.emit(self._build_snapshot())
 
+    # ------------------------------------------------------------------
+    # Wire console feed
+    # ------------------------------------------------------------------
+
+    def _emit_wire(self, direction: str, text: str) -> None:
+        """Transport hook. Runs on this worker's thread; the signal auto-queues."""
+        self.wire.emit(
+            WireEvent(
+                port=self.port,
+                device_id=self.device_id,
+                direction=direction,
+                text=text,
+                when=time.time(),
+            )
+        )
+
+    def _emit_ack(self, ack: CommandAck) -> None:
+        """Emit an ack and echo it to the console.
+
+        Every command is owed exactly one ack, so funnelling them through here
+        means the console cannot miss a result -- and the ack is what carries
+        the confirmation for a setpoint, since set_and_verify does its readback
+        with a query that the console's default filter hides.
+        """
+        if ack.ok and ack.confirmed:
+            self._emit_wire(WIRE_OK, f"{ack.tag} confirmed {_ack_value(ack.actual)}")
+        else:
+            detail = ack.message or "not confirmed"
+            self._emit_wire(WIRE_BAD, f"{ack.tag} {detail}")
+        self.ack.emit(ack)
+
     def _set_connection(self, state: ConnectionState, detail: str = "") -> None:
         if state is self.connection and not detail:
             return
         self.connection = state
         if detail:
             self.last_error = detail
+        # One place covers connect, park, degrade, fault and drop.
+        self._emit_wire(WIRE_LINK, f"{state.value}{f': {detail}' if detail else ''}")
         self.connection_changed.emit(state, detail)
         self._emit_snapshot()
+
+    # ------------------------------------------------------------------
+    # Releasing the instrument
+    # ------------------------------------------------------------------
+
+    def _release_to_local(self) -> None:
+        """Hand the front panel back, before dropping the port.
+
+        Closing the port does not clear remote mode: the REMOTE light stays lit
+        and the knob and output buttons stay locked out until the instrument is
+        told LOCAL. So this has to go out *before* close(), and it must never
+        raise -- on a link that has already failed there is nothing to hand back
+        and nothing useful to say about it.
+        """
+        if not self._transport.is_open:
+            return
+        try:
+            self._transport.write(scpi.LOCAL)
+        except TransportError:
+            log.debug("could not send LOCAL to %s", self.port, exc_info=True)
 
     # ------------------------------------------------------------------
     # Thread lifecycle
@@ -281,23 +345,13 @@ class DeviceWorker(QObject):
             if timer is not None:
                 timer.stop()
         self._queue.clear()
+        # Quitting the app must leave the knob usable too, not just an explicit
+        # disconnect.
+        self._release_to_local()
         self._transport.close()
         self.connection = ConnectionState.DISCONNECTED
 
-    @Slot(bool)
-    def set_polling(self, enabled: bool) -> None:
-        self._polling_enabled = enabled
-        if not enabled:
-            if self._fast_timer is not None:
-                self._fast_timer.stop()
-            if self._slow_timer is not None:
-                self._slow_timer.stop()
-        elif self.connection.is_usable:
-            self._start_poll_timers()
-
     def _start_poll_timers(self) -> None:
-        if not self._polling_enabled:
-            return
         for timer in (self._fast_timer, self._slow_timer, self._errstr_timer):
             if timer is not None and not timer.isActive():
                 timer.start()
@@ -353,7 +407,7 @@ class DeviceWorker(QObject):
         self._enqueue(PRIO_SYNC, self._connect, "connect")
 
     def _connect(self) -> None:
-        if self._shutting_down or self.connection.is_usable:
+        if self._shutting_down or self._user_offline or self.connection.is_usable:
             return
         self._set_connection(ConnectionState.OPENING)
         self._transport.open()
@@ -385,10 +439,13 @@ class DeviceWorker(QObject):
         self.identified.emit(self.idn)
 
         if not self.caps.any:
+            # Without a probe there is nothing else to try, and guessing would
+            # mean interrogating a laser driver about a TEC it does not have.
             self._transport.close()
             self._set_connection(
                 ConnectionState.FAULT,
-                f"{self.port} identified as {info.model_raw} but no subsystem responded",
+                f"{self.port} is model {info.model_raw!r}, which this app does "
+                f"not recognise; set the type manually in setup",
             )
             return
 
@@ -399,49 +456,23 @@ class DeviceWorker(QObject):
         self._start_poll_timers()
 
     def _resolve_caps(self, info: IdnInfo) -> Capabilities:
-        """Decide what this unit can do.
+        """Decide what this unit can do, from its model number.
 
-        A manual override wins outright. Otherwise the capability probe is
-        authoritative and the model-name heuristic is only a cross-check: a
-        model table that has never been run against real hardware is not
-        something to trust over the instrument's own answers.
+        There used to be a runtime probe here that asked every instrument for a
+        temperature and a current. On a laser-only unit the TEC query is answered
+        with E-998 "Not supported" -- twice, because the transport retries once --
+        so every connect queued two instrument errors and burned two read
+        timeouts to learn what the model number already said.
+
+        The model number is authoritative: it is what the manual documents
+        ``*IDN?`` and ``EQUIP?`` as returning, and the 4000/5000/6000 families
+        are exactly the laser / TEC / combo split.
         """
         if self.caps_override is not None:
             self._caps_source = "config"
             return self.caps_override
-
-        probed = self._probe_caps()
-        self._caps_source = "probe"
-        if probed.any and info.caps.any and probed != info.caps:
-            log.warning(
-                "%s: capability probe (%s) disagrees with model %r (%s); trusting probe",
-                self.port,
-                probed.describe(),
-                info.model_raw,
-                info.caps.describe(),
-            )
-        if not probed.any:
-            # Both probes were silent. Fall back to the name so a working unit
-            # is not discarded over an unexpected error reply.
-            self._caps_source = info.caps_source
-            return info.caps
-        return probed
-
-    def _probe_caps(self) -> Capabilities:
-        has_tec = self._probe_subsystem(scpi.TEC_T_MEAS)
-        has_laser = self._probe_subsystem(scpi.LAS_LDI_MEAS)
-        try:
-            self._transport.query(scpi.ERRSTR)  # drain what the probe queued
-        except TransportError:
-            pass
-        return Capabilities(tec=has_tec, laser=has_laser)
-
-    def _probe_subsystem(self, command: str) -> bool:
-        """True if the subsystem answers. A timeout means absent, not broken."""
-        try:
-            return self._transport.query_float(command) is not None
-        except TransportTimeout:
-            return False
+        self._caps_source = info.caps_source
+        return info.caps
 
     # ------------------------------------------------------------------
     # Polling
@@ -451,7 +482,8 @@ class DeviceWorker(QObject):
         if not self.connection.is_usable:
             return
         if len(self._queue) > MAX_QUEUE_DEPTH:
-            self.dropped_rounds += 1
+            # Poll data is disposable; dropping a round is how a degraded link
+            # stops the queue growing without bound.
             log.debug("%s: dropping a poll round, queue depth %d", self.port, len(self._queue))
             return
         self._enqueue(PRIO_POLL, self._read_fast_tier, "fast")
@@ -498,7 +530,6 @@ class DeviceWorker(QObject):
         if not self.connection.is_usable:
             return
         if len(self._queue) > MAX_QUEUE_DEPTH:
-            self.dropped_rounds += 1
             return
         self._enqueue(PRIO_SYNC, self._read_slow_tier, "slow")
         self._enqueue(PRIO_SYNC, self._emit_snapshot, "emit")
@@ -564,6 +595,7 @@ class DeviceWorker(QObject):
         for text in errors:
             self.last_error = text
             log.info("%s reported: %s", self.port, text)
+            self._emit_wire(WIRE_ERROR, f"instrument: {text}")
             self.device_error.emit(text)
 
     # ------------------------------------------------------------------
@@ -584,6 +616,8 @@ class DeviceWorker(QObject):
     def _arm_write_timer(self) -> None:
         # Nudge auto-repeat generates ~8 events/s and a held button many more.
         # Coalescing turns a burst into one write of the final value.
+        if self._user_offline:
+            return
         if self._write_timer is not None and not self._write_timer.isActive():
             self._write_timer.start()
 
@@ -613,7 +647,7 @@ class DeviceWorker(QObject):
             scpi.TEMP_TOLERANCE_C,
         )
         self._t_set = actual if actual is not None else self._t_set
-        self.ack.emit(
+        self._emit_ack(
             CommandAck(
                 device_id=self.device_id,
                 tag="tec_setpoint",
@@ -634,7 +668,7 @@ class DeviceWorker(QObject):
             scpi.CURRENT_TOLERANCE_MA,
         )
         self._l_set = actual if actual is not None else self._l_set
-        self.ack.emit(
+        self._emit_ack(
             CommandAck(
                 device_id=self.device_id,
                 tag="laser_setpoint",
@@ -689,7 +723,7 @@ class DeviceWorker(QObject):
         else:
             self._l_out = actual
         confirmed = actual is not None and actual is on
-        self.ack.emit(
+        self._emit_ack(
             CommandAck(
                 device_id=self.device_id,
                 tag=tag,
@@ -710,6 +744,7 @@ class DeviceWorker(QObject):
     @Slot()
     def reconnect(self) -> None:
         """Drop the link and reconnect now, resetting the backoff."""
+        self._user_offline = False
         self._stop_poll_timers()
         self._transport.close()
         self._reconnect_attempt = 0
@@ -717,16 +752,59 @@ class DeviceWorker(QObject):
         self._set_connection(ConnectionState.DISCONNECTED, "reconnecting")
         self._enqueue_connect()
 
-    @Slot(str)
-    def send_raw(self, command: str) -> None:
-        """Send an arbitrary command. Debug console only."""
-        def action() -> None:
-            if command.strip().endswith("?"):
-                log.info("%s raw %r -> %r", self.port, command, self._transport.query(command))
-            else:
-                self._transport.write(command)
+    @Slot()
+    def disconnect_link(self) -> None:
+        """Release the port and stay off it until told otherwise.
 
-        self._enqueue(PRIO_USER, action, "raw")
+        Deliberately not shutdown(): that sets _shutting_down, which is never
+        cleared, so a shut-down worker can never be revived. This one leaves the
+        worker alive and reconnectable, which is the whole point -- the
+        instrument can be handed to another application and taken back.
+        """
+        self._user_offline = True
+        self._stop_poll_timers()
+        for timer in (self._write_timer, self._reconnect_timer):
+            if timer is not None:
+                timer.stop()
+        self._queue.clear()
+        self._fail_pending_writes("disconnected before the write went out")
+        # The whole point of the disconnect: releasing the port frees it for other
+        # software, but only LOCAL frees the knob and the output buttons.
+        self._release_to_local()
+        self._transport.close()
+        self._reconnect_attempt = 0
+        self._reset_readings()
+        self._set_connection(ConnectionState.STANDBY, "released to local control")
+
+    @Slot()
+    def connect_link(self) -> None:
+        """Come back after a manual disconnect."""
+        self._user_offline = False
+        self._reconnect_attempt = 0
+        self._enqueue_connect()
+
+    def _fail_pending_writes(self, reason: str) -> None:
+        """Resolve debounced writes that will now never be sent.
+
+        Every command is owed exactly one ack. Without this the setpoint box
+        that queued the value stays amber "pending" forever, which reads as "the
+        instrument is still thinking about it" -- the opposite of the truth.
+        """
+        celsius, self._pending_tec_setpoint = self._pending_tec_setpoint, None
+        milliamps, self._pending_laser_setpoint = self._pending_laser_setpoint, None
+        for tag, value in (("tec_setpoint", celsius), ("laser_setpoint", milliamps)):
+            if value is None:
+                continue
+            self._emit_ack(
+                CommandAck(
+                    device_id=self.device_id,
+                    tag=tag,
+                    value=value,
+                    ok=False,
+                    confirmed=False,
+                    message=reason,
+                )
+            )
 
     # ------------------------------------------------------------------
     # Failure handling
@@ -734,11 +812,12 @@ class DeviceWorker(QObject):
 
     def _on_io_error(self, exc: TransportError, job: Job) -> None:
         self.last_error = str(exc)
+        self._emit_wire(WIRE_ERROR, self.last_error)
         self.device_error.emit(self.last_error)
         if job.fail_tag:
             # Every command gets exactly one ack. A silent success would be
             # indistinguishable from a lost write.
-            self.ack.emit(
+            self._emit_ack(
                 CommandAck(
                     device_id=self.device_id,
                     tag=job.fail_tag,
@@ -756,6 +835,11 @@ class DeviceWorker(QObject):
             self._set_connection(ConnectionState.DEGRADED, self.last_error)
 
     def _go_disconnected(self, detail: str) -> None:
+        if self._user_offline:
+            # An in-flight failure arriving after a manual disconnect. The port
+            # is already closed on purpose; do not overwrite STANDBY or restart
+            # the backoff ladder.
+            return
         self._stop_poll_timers()
         self._transport.close()
         self._queue.clear()
@@ -763,7 +847,9 @@ class DeviceWorker(QObject):
         self._schedule_reconnect()
 
     def _schedule_reconnect(self) -> None:
-        if self._shutting_down or self._reconnect_timer is None:
+        # _user_offline is what makes a manual disconnect stick: without it the
+        # ladder would drag the link back up within 1-10 seconds.
+        if self._shutting_down or self._user_offline or self._reconnect_timer is None:
             return
         index = min(self._reconnect_attempt, len(self._backoff_s) - 1)
         delay_s = self._backoff_s[index]
@@ -771,17 +857,6 @@ class DeviceWorker(QObject):
         self._reconnect_timer.start(int(delay_s * 1000))
         log.debug("%s: reconnecting in %.1fs (attempt %d)", self.port, delay_s,
                   self._reconnect_attempt)
-
-    # ------------------------------------------------------------------
-    # Diagnostics
-    # ------------------------------------------------------------------
-
-    def latency_stats(self) -> dict[str, float] | None:
-        return self._transport.latency_stats()
-
-    @property
-    def desyncs(self) -> int:
-        return self._transport.desyncs
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"<DeviceWorker {self.device_id} {self.port} {self.connection.value}>"

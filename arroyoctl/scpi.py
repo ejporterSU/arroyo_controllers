@@ -10,9 +10,12 @@ constants, limits, or control mode. Those are configured on the hardware front
 panel. The absence of the function is the safety mechanism: you can verify that
 this application cannot change your PID loop by reading this module.
 
-Command vocabulary cross-checked against the vendor library at
-``arroyo_tec/serial_interface.py`` (Arroyo Instruments / K. R. Williamson, MIT).
-No vendor code is used.
+Command vocabulary taken from Arroyo's Computer Interfacing Manual
+(``ArroyoComputerInterfacingManual.pdf``, P/N 530-1003 Rev P), which is the
+authority for the reply formats and for which commands each family supports.
+Cross-checked against Arroyo's own Python library (Arroyo Instruments /
+K. R. Williamson, MIT), https://github.com/ArroyoInst/arroyo_tec -- read as a
+reference only, never imported.
 
 Watch the read/write asymmetry, which is easy to get backwards:
 
@@ -44,7 +47,13 @@ TERMINATOR = b"\r\n"
 IDN = "*IDN?"
 ERRSTR = "ERRSTR?"
 BEEP = "BEEP 1"
-RUN_TIME = "TIME?"
+
+# Hands the front panel back. Any command puts the instrument into remote mode,
+# where -- per the Computer Interfacing Manual's REMSET entry -- "the set point
+# cannot be changed and output cannot be turned on or off". Closing the port does
+# NOT undo that; only this does: "After issuing the LOCAL command, the remote
+# light will go out, and front panel controls will be enabled."
+LOCAL = "LOCAL"
 
 # --------------------------------------------------------------------------
 # TEC subsystem
@@ -55,7 +64,6 @@ TEC_T_SET_Q = "TEC:SET:T?"  # temperature setpoint, degC
 TEC_MODE_Q = "TEC:MODE?"  # "T" | "R" | "ITE"
 TEC_OUT_Q = "TEC:OUT?"  # 0 | 1
 TEC_ITE_MEAS = "TEC:ITE?"  # measured TEC current, A
-TEC_ITE_SET_Q = "TEC:SET:ITE?"  # TEC current setpoint, A
 TEC_V_MEAS = "TEC:V?"  # measured TEC voltage, V
 TEC_LIM_THI_Q = "TEC:LIM:THI?"  # high temperature limit, degC
 TEC_LIM_TLO_Q = "TEC:LIM:TLO?"  # low temperature limit, degC
@@ -95,7 +103,6 @@ LAS_OUT_Q = "LAS:OUT?"  # 0 | 1
 LAS_LIM_LDI_Q = "LAS:LIM:LDI?"  # laser current limit, mA
 
 LAS_MODES = ("ILBW", "IHBW", "MDP", "MDI")
-LAS_CONSTANT_CURRENT_MODES = ("ILBW", "IHBW")
 
 
 def las_set_current(milliamps: float) -> str:
@@ -150,21 +157,6 @@ def parse_float(reply: str | None) -> float | None:
         return None
     return value
 
-
-def parse_floats(reply: str | None) -> list[float] | None:
-    """Parse a comma-separated float reply, e.g. ``TEC:PID?``. None on failure."""
-    if reply is None:
-        return None
-    text = reply.strip()
-    if not text:
-        return None
-    out: list[float] = []
-    for field in text.split(","):
-        value = parse_float(field)
-        if value is None:
-            return None
-        out.append(value)
-    return out
 
 
 def parse_bool(reply: str | None) -> bool | None:
@@ -330,16 +322,77 @@ def caps_from_model(model_raw: str) -> tuple[Capabilities, str, str]:
     return CAPS_NONE, "unknown", "unknown"
 
 
+def _is_family_word(word: str) -> bool:
+    """Is this a product-family name rather than a serial number?"""
+    upper = word.upper()
+    return any(keyword in upper for keyword, _family, _caps in _FAMILY_KEYWORDS)
+
+
+def _parse_spaced_idn(raw: str) -> tuple[str, str, str, str]:
+    """Split the documented ``Arroyo Model SN Ver Build`` form.
+
+    Returns ``(vendor, model_raw, serial, firmware)``. The build number, when
+    present, is deliberately dropped: nothing in this app uses it, and keeping it
+    out of ``model_raw`` is what stops the whole string being displayed as the
+    model.
+
+    The model is located by being the first token that starts with a digit, so a
+    multi-word vendor ("Arroyo Instruments 5305 ...") still parses.
+    """
+    words = raw.split()
+    model_at = next(
+        (index for index, word in enumerate(words) if _LEADING_DIGITS.match(word)),
+        None,
+    )
+    if model_at is None:
+        # No part number anywhere. Treat the lot as the model rather than
+        # inventing a serial out of whatever happened to be in field two.
+        return "", raw, "", ""
+
+    vendor = " ".join(words[:model_at])
+    rest = words[model_at:]
+
+    # Real hardware sends a bare part number, but a descriptive name may follow
+    # it ("6305 ComboSource"). Absorb any family words into the model rather than
+    # mistaking one for a serial number -- an invented serial is worse than a
+    # missing one, because the wrong-instrument guard would then compare against
+    # it and refuse a perfectly good unit.
+    model_words = [rest[0]]
+    index = 1
+    while index < len(rest) and _is_family_word(rest[index]):
+        model_words.append(rest[index])
+        index += 1
+
+    model_raw = " ".join(model_words)
+    serial = rest[index] if index < len(rest) else ""
+    firmware = rest[index + 1] if index + 1 < len(rest) else ""
+    return vendor, model_raw, serial, firmware
+
+
 def parse_idn(reply: str | None) -> IdnInfo | None:
     """Parse ``*IDN?``.
 
-    Expected shape::
+    The Computer Interfacing Manual documents the reply as **space**-separated::
+
+        Arroyo Model SN Ver Build
+        Arroyo 4205-DR 230423052 v2.21 253
+
+    which is what real hardware returns. This module previously assumed the
+    comma-separated ILX/Newport-compatible shape::
 
         Arroyo Instruments,5305 TECSource,serialnumber,firmwareversion
 
-    Tolerates missing trailing fields and extra fields. Returns None only when
-    there is nothing usable at all; the caller decides whether a non-Arroyo
-    reply disqualifies the port.
+    and so parsed an empty serial and firmware out of every genuine reply. That
+    mattered beyond cosmetics: the wrong-instrument guard in
+    :mod:`arroyoctl.ioworker` is written as ``if expected_serial and
+    info.serial``, so an empty serial silently disabled it -- on a bench where
+    Windows renumbers COM ports on replug, which is the exact hazard it exists
+    for.
+
+    Both shapes are accepted: commas win when present, since that form is
+    unambiguous, and the documented space form is used otherwise. Returns None
+    only when there is nothing usable at all; the caller decides whether a
+    non-Arroyo reply disqualifies the port.
     """
     if reply is None:
         return None
@@ -347,21 +400,14 @@ def parse_idn(reply: str | None) -> IdnInfo | None:
     if not raw:
         return None
 
-    fields = [field.strip() for field in raw.split(",")]
-    vendor = fields[0] if len(fields) > 0 else ""
-    model_raw = fields[1] if len(fields) > 1 else ""
-    serial = fields[2] if len(fields) > 2 else ""
-    firmware = fields[3] if len(fields) > 3 else ""
-
-    # Some replies put vendor and model in one field ("Arroyo 5305 TECSource").
-    # If there is no comma at all, try to split the vendor prefix off.
-    if len(fields) == 1 and VENDOR_TOKEN in vendor.upper():
-        words = vendor.split()
-        for index, word in enumerate(words):
-            if _LEADING_DIGITS.match(word):
-                vendor = " ".join(words[:index])
-                model_raw = " ".join(words[index:])
-                break
+    if "," in raw:
+        fields = [field.strip() for field in raw.split(",")]
+        vendor = fields[0]
+        model_raw = fields[1] if len(fields) > 1 else ""
+        serial = fields[2] if len(fields) > 2 else ""
+        firmware = fields[3] if len(fields) > 3 else ""
+    else:
+        vendor, model_raw, serial, firmware = _parse_spaced_idn(raw)
 
     caps, family, source = caps_from_model(model_raw)
     return IdnInfo(

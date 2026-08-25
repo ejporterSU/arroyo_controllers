@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
 from PySide6.QtCore import QObject, Signal, Slot
@@ -21,7 +21,7 @@ from PySide6.QtCore import QObject, Signal, Slot
 from . import ports as ports_mod
 from . import scpi
 from .scpi import CAPS_NONE, Capabilities, IdnInfo
-from .transport import SerialTransport, TransportError, TransportTimeout
+from .transport import SerialTransport, TransportError
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +42,6 @@ class ScanResult:
     caps: Capabilities = CAPS_NONE
     caps_source: str = "unknown"
     error: str = ""
-    latency: dict[str, float] | None = field(default=None)
 
     @property
     def ok(self) -> bool:
@@ -70,7 +69,6 @@ def probe_port(
     usb_serial: str = "",
     timeout_s: float = PROBE_TIMEOUT_S,
     baud: int = scpi.BAUD,
-    measure_latency: bool = False,
 ) -> ScanResult:
     """Open one port, identify it, and work out what it can do."""
     result = ScanResult(port=port, description=description, usb_serial=usb_serial)
@@ -93,31 +91,20 @@ def probe_port(
             result.idn = info
             return result
 
-        caps = _probe_caps(transport)
-        source = "probe"
-        if not caps.any:
-            # Both subsystems silent. Fall back on the model name rather than
-            # discarding a unit over an unexpected error reply.
-            caps, source = info.caps, info.caps_source
-        elif info.caps.any and caps != info.caps:
-            log.warning(
-                "%s: probe says %s but model %r says %s; trusting the probe",
-                port, caps.describe(), info.model_raw, info.caps.describe(),
-            )
-
+        # Straight from the model number. Probing each subsystem meant asking a
+        # laser-only unit for a temperature, which it answers with E-998 "Not
+        # supported" -- so a scan used to leave errors queued in every
+        # instrument it touched.
+        caps, source = info.caps, info.caps_source
         result.idn = info.with_caps(caps, source)
         result.caps = caps
         result.caps_source = source
         if not caps.any:
-            result.error = f"identified as {info.model_raw} but no subsystem responded"
+            result.error = (
+                f"model {info.model_raw!r} is not recognised; "
+                f"set the type manually in setup"
+            )
 
-        if measure_latency:
-            for _ in range(10):
-                try:
-                    transport.query(scpi.IDN)
-                except TransportError:
-                    break
-            result.latency = transport.latency_stats()
     except TransportError as exc:
         result.error = str(exc)
     finally:
@@ -125,22 +112,6 @@ def probe_port(
     return result
 
 
-def _probe_caps(transport: SerialTransport) -> Capabilities:
-    has_tec = _responds(transport, scpi.TEC_T_MEAS)
-    has_laser = _responds(transport, scpi.LAS_LDI_MEAS)
-    try:
-        transport.query(scpi.ERRSTR)  # drain the errors the probe just queued
-    except TransportError:
-        pass
-    return Capabilities(tec=has_tec, laser=has_laser)
-
-
-def _responds(transport: SerialTransport, command: str) -> bool:
-    """True if the subsystem answers. A timeout means absent, not broken."""
-    try:
-        return transport.query_float(command) is not None
-    except TransportTimeout:
-        return False
 
 
 def scan_ports(
@@ -153,7 +124,6 @@ def scan_ports(
     exclude=(),
     timeout_s: float = PROBE_TIMEOUT_S,
     baud: int = scpi.BAUD,
-    measure_latency: bool = False,
     max_workers: int = MAX_PARALLEL_PROBES,
     progress: Callable[[int, int, str], None] | None = None,
     found: Callable[[ScanResult], None] | None = None,
@@ -176,7 +146,6 @@ def scan_ports(
             usb_serial=str(getattr(info, "serial_number", "") or ""),
             timeout_s=timeout_s,
             baud=baud,
-            measure_latency=measure_latency,
         )
 
     results: list[ScanResult] = []

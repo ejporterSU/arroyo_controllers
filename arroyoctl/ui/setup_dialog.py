@@ -35,13 +35,6 @@ COL_NAME, COL_TYPE, COL_MODEL, COL_SERIAL, COL_PORT, COL_STATUS = range(6)
 ROLE_PANEL = Qt.UserRole + 1
 ROLE_DEVICE = Qt.UserRole + 2
 
-TYPE_CHOICES = (
-    ("Auto", None),
-    ("TEC", "tec"),
-    ("Current", "current"),
-    ("Combo", "combo"),
-)
-
 
 class SetupDialog(QDialog):
     """The one place devices are added, named, paired and ordered."""
@@ -155,19 +148,6 @@ class SetupDialog(QDialog):
         row.setSpacing(8)
 
         row.addWidget(QLabel("Poll interval", self))
-        self.poll_box = QSpinBox(self)
-        self.poll_box.setRange(100, 5000)
-        self.poll_box.setSingleStep(100)
-        self.poll_box.setSuffix(" ms")
-        self.poll_box.setValue(self.config.polling.fast_ms)
-        row.addWidget(self.poll_box)
-
-        row.addWidget(QLabel("Density", self))
-        self.density_box = QComboBox(self)
-        self.density_box.addItems(["compact", "comfortable"])
-        self.density_box.setCurrentText(self.config.ui.density)
-        row.addWidget(self.density_box)
-
         row.addWidget(QLabel("UI scale", self))
         self.scale_box = QComboBox(self)
         for value in (90, 100, 115, 130):
@@ -176,23 +156,16 @@ class SetupDialog(QDialog):
         self.scale_box.setCurrentIndex(max(0, index))
         row.addWidget(self.scale_box)
 
-        row.addWidget(QLabel("Theme", self))
-        self.theme_box = QComboBox(self)
-        self.theme_box.addItems(["dark", "light"])
-        self.theme_box.setCurrentText(self.config.ui.theme)
-        row.addWidget(self.theme_box)
-
         row.addStretch(1)
         self.restart_note = QLabel("", self)
         self.restart_note.setObjectName("badge")
         row.addWidget(self.restart_note)
 
-        for widget in (self.density_box, self.scale_box, self.theme_box):
-            widget.currentIndexChanged.connect(
-                lambda _index: self.restart_note.setText(
-                    "appearance changes apply on restart"
-                )
+        self.scale_box.currentIndexChanged.connect(
+            lambda _index: self.restart_note.setText(
+                "the UI scale applies on restart"
             )
+        )
         outer.addLayout(row)
 
     # ------------------------------------------------------------------
@@ -535,9 +508,6 @@ class SetupDialog(QDialog):
     # ------------------------------------------------------------------
 
     def result_config(self) -> AppConfig:
-        self.config.polling.fast_ms = self.poll_box.value()
-        self.config.ui.density = self.density_box.currentText()
         self.config.ui.ui_scale = int(self.scale_box.currentData())
-        self.config.ui.theme = self.theme_box.currentText()
         self._renumber()
         return self.config
